@@ -12,6 +12,7 @@
 //   [render]
 //   width=2880
 //   height=2160
+//   gpu_vertex_processing=1
 // Missing lines mean 2880x2160; 640x480 disables the override.
 
 #include <cmath>
@@ -42,6 +43,10 @@ inline bool passthrough = false;
 // to the current call.
 inline bool ScalingActive() { return enabled && !passthrough; }
 
+// Create the device with hardware vertex processing where the game asks for
+// software (see OverrideBehaviorFlags).
+inline bool gpu_vertex_processing = true;
+
 // Last viewport the game set, unscaled, so GetViewport can keep the illusion.
 inline D3DVIEWPORT9 last_game_viewport = { 0, 0, 640, 480, 0.0f, 1.0f };
 
@@ -52,6 +57,7 @@ inline void LoadConfig() {
     if (!GetCurrentDirectoryA(MAX_PATH, path))
         return;
     strcat_s(path, "\\psobbvr.ini");
+    gpu_vertex_processing = settings::GetInt("render", "gpu_vertex_processing", 1, path) != 0;
     const UINT w = settings::GetInt("render", "width", 2880, path);
     const UINT h = settings::GetInt("render", "height", 2160, path);
     if (w >= 640 && h >= 480 && w <= 16384 && h <= 16384 && !(w == 640 && h == 480)) {
@@ -74,6 +80,22 @@ inline void OverridePresentParameters(D3DPRESENT_PARAMETERS& params) {
         params.BackBufferWidth = target_width;
         params.BackBufferHeight = target_height;
     }
+}
+
+// The game's "Fog emulation" option clears a flag (0x00A21A80, written by
+// 0x00836BC0) that makes its device creation (0x00837C49, 0x008381C4) ask for
+// software vertex processing: the CPU then transforms every vertex, once per
+// eye here, and the frame rate collapses. Its other fog options ask for
+// hardware processing first, so the swap gives fog emulation the device type
+// they already get. Adapters without hardware transform keep the request.
+inline DWORD OverrideBehaviorFlags(IDirect3D9* d3d, UINT adapter, D3DDEVTYPE type, DWORD flags) {
+    if (!gpu_vertex_processing || (flags & D3DCREATE_SOFTWARE_VERTEXPROCESSING) == 0)
+        return flags;
+    D3DCAPS9 caps = {};
+    if (FAILED(d3d->GetDeviceCaps(adapter, type, &caps)) ||
+        (caps.DevCaps & D3DDEVCAPS_HWTRANSFORMANDLIGHT) == 0)
+        return flags;
+    return (flags & ~DWORD(D3DCREATE_SOFTWARE_VERTEXPROCESSING)) | D3DCREATE_HARDWARE_VERTEXPROCESSING;
 }
 
 inline bool IsRhwFvf(DWORD fvf) {

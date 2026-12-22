@@ -107,6 +107,9 @@ void LoadConfig() {
     config.controllers = settings::GetInt("vr", "controllers", 1, path) != 0;
     config.allow_any_runtime =
         settings::GetInt("vr", "allow_any_runtime", 0, path) != 0;
+    config.layer_pad = (int)settings::GetInt("vr", "layer_pad", 1, path);
+    if (config.layer_pad < 0 || config.layer_pad > 2)
+        config.layer_pad = 1;
     config.vr_fail_message =
         settings::GetInt("vr", "vr_fail_message", 1, path) != 0;
     config.vr_fail_exit =
@@ -465,7 +468,8 @@ void LoadConfig() {
               "stick_locomotion=%d head_move=%d world_scale=%.2f eye_height_auto=%d "
               "eye_offset_m=%.2f hand_presence=%d ik_arms=%d hud_layer=%d hud_lock=%d "
               "hud_follow=%.0f/%.2f/%.2f menu %.0f menu_lock=%d "
-              "allow_any_runtime=%d vr_fail_message=%d vr_fail_exit=%d; [bindings] %s",
+              "allow_any_runtime=%d layer_pad=%d vr_fail_message=%d vr_fail_exit=%d; "
+              "[bindings] %s",
               config.enabled ? 1 : 0, config.backend_openxr ? "openxr" : "openvr",
               config.controllers ? 1 : 0, config.stick_locomotion ? 1 : 0,
               config.head_move,
@@ -475,7 +479,7 @@ void LoadConfig() {
               config.hud_lock, config.hud_follow_deg, config.hud_follow_wait_s,
               config.hud_follow_glide_s, config.hud_follow_menu_deg,
               config.menu_lock ? 1 : 0,
-              config.allow_any_runtime ? 1 : 0,
+              config.allow_any_runtime ? 1 : 0, config.layer_pad,
               config.vr_fail_message ? 1 : 0, config.vr_fail_exit ? 1 : 0,
               bind_n > 0 ? "section present" : "section absent (defaults)");
     diag::Log("launch: openvr_api.dll %s, openxr_loader.dll %s",
@@ -483,6 +487,41 @@ void LoadConfig() {
                   ? "present" : "MISSING",
               GetFileAttributesA("openxr_loader.dll") != INVALID_FILE_ATTRIBUTES
                   ? "present" : "MISSING");
+    // Under Wine / Proton: the version, and two launch settings that bear
+    // on its 32-bit OpenXR bridge (Wine hands the host's environment
+    // variables to the game). Proton's notes ask for PROTON_USE_WOW64=1.
+    if (const char* wine = WineVersion()) {
+        char wow64[32] = "", game_id[32] = "";
+        const bool have_wow64 = GetEnvironmentVariableA(
+            "PROTON_USE_WOW64", wow64, sizeof(wow64)) != 0;
+        const bool have_game_id = GetEnvironmentVariableA(
+            "SteamGameId", game_id, sizeof(game_id)) != 0;
+        diag::Log("launch: running under Wine %s; PROTON_USE_WOW64 %s, "
+                  "SteamGameId %s",
+                  wine, have_wow64 ? wow64 : "not set",
+                  have_game_id ? game_id : "not set");
+    }
+}
+
+const char* WineVersion() {
+    static bool looked = false;
+    static const char* version = nullptr;
+    if (!looked) {
+        looked = true;
+        // ntdll exports wine_get_version only under Wine.
+        typedef const char*(__cdecl * WineGetVersionFn)(void);
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        const auto get_version = ntdll == nullptr
+            ? nullptr
+            : reinterpret_cast<WineGetVersionFn>(
+                  GetProcAddress(ntdll, "wine_get_version"));
+        if (get_version != nullptr) {
+            version = get_version();
+            if (version == nullptr)
+                version = "(version unknown)";
+        }
+    }
+    return version;
 }
 
 // The box was shown and dismissed - leave now rather than run flat.
@@ -517,6 +556,29 @@ void ReportLaunchFailure(const char* error) {
         return;
     }
     char text[1400];
+    // Under Wine / Proton the Windows checklist is the wrong advice: name
+    // what Proton's 32-bit OpenXR bridge needs instead.
+    if (WineVersion() != nullptr) {
+        snprintf(text, sizeof(text),
+                 "PSOBB VR could not start the headset:\n\n%s\n\n%s"
+                 "The game is running under Wine / Proton, which is not "
+                 "officially supported. Checklist:\n"
+                 "  1. Proton 11.0-3 or later, with PROTON_USE_WOW64=1 in the "
+                 "game's Steam launch options (older Proton has no 32-bit "
+                 "OpenXR).\n"
+                 "  2. The game is started through Steam, as a non-Steam game "
+                 "with Proton forced - not from a plain Wine prefix.\n"
+                 "  3. SteamVR is running and shows the headset BEFORE the "
+                 "game starts, and is set as the OpenXR runtime (SteamVR "
+                 "Settings > OpenXR).\n\n"
+                 "Then relaunch. The psobbvr-*.log files in the game folder "
+                 "have the details - send them with a bug report.",
+                 error, after);
+        MessageBoxA(nullptr, text, "PSOBB VR - VR did not start",
+                    MB_ICONWARNING | MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
+        ExitAfterFailureBox();
+        return;
+    }
     snprintf(text, sizeof(text),
              "PSOBB VR could not start the headset:\n\n%s\n\n%s"
              "Checklist:\n"

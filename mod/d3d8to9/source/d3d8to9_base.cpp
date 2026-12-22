@@ -188,6 +188,11 @@ HRESULT STDMETHODCALLTYPE Direct3D8::CreateDevice(UINT Adapter, D3DDEVTYPE Devic
 	resolution::OverridePresentParameters(PresentParams);
 	stereo::OverridePresentParameters(PresentParams);
 
+	// psobbvr: hardware vertex processing in place of software
+	// (psobbvr_resolution.hpp).
+	const DWORD RequestedFlags = BehaviorFlags;
+	BehaviorFlags = resolution::OverrideBehaviorFlags(ProxyInterface, Adapter, DeviceType, BehaviorFlags);
+
 	IDirect3DDevice9 *DeviceInterface = nullptr;
 
 	// psobbvr: on the Ex interface the device must come from CreateDeviceEx -
@@ -223,9 +228,12 @@ HRESULT STDMETHODCALLTYPE Direct3D8::CreateDevice(UINT Adapter, D3DDEVTYPE Devic
 		          (int)PresentParams.BackBufferFormat, (int)PresentParams.Windowed, (unsigned long)BehaviorFlags);
 		return hr;
 	}
-	diag::Log("d3d: device created (%s, backbuffer %ux%u, windowed %d)",
+	diag::Log("d3d: device created (%s, backbuffer %ux%u, windowed %d, flags 0x%lX, the game asked for 0x%lX%s)",
 	          d3d9ex::active ? "D3D9Ex" : "plain D3D9",
-	          PresentParams.BackBufferWidth, PresentParams.BackBufferHeight, (int)PresentParams.Windowed);
+	          PresentParams.BackBufferWidth, PresentParams.BackBufferHeight, (int)PresentParams.Windowed,
+	          (unsigned long)BehaviorFlags, (unsigned long)RequestedFlags,
+	          (BehaviorFlags & D3DCREATE_SOFTWARE_VERTEXPROCESSING) != 0
+	              ? " - software vertex processing, expect a low frame rate" : "");
 
 	*ppReturnedDeviceInterface = new Direct3DDevice8(this, DeviceInterface, BehaviorFlags, PresentParams.EnableAutoDepthStencil ? PresentParams.AutoDepthStencilFormat : D3DFMT_UNKNOWN, (PresentParams.Flags & D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL) != 0);
 

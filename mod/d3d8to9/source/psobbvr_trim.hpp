@@ -63,10 +63,11 @@ inline int zone = 0;
 inline float last_world[3] = {};
 
 // The body root matrix sits at the feet (the drop shadow 0.3 units above;
-// lunges move it horizontally). When the current WORLD matrix is the body
-// root and body_cull is set, the draw paths cull backfaces so the torso
-// interior vanishes when the camera is inside it (the game draws
-// characters two-sided).
+// lunges move it horizontally) and comes from the game's character
+// matrix-set routine. When the current WORLD matrix is the body root and
+// body_cull is set, the draw paths cull backfaces so the torso interior
+// vanishes when the camera is inside it (the game draws characters
+// two-sided).
 inline bool body_zone = false;
 inline DWORD game_cullmode = 3;  // shadows the game's D3DRS_CULLMODE
 
@@ -191,7 +192,9 @@ inline void OnFrame() {
 
 // boxed = the viewport is a sub-box (the minimap radar), which draws our
 // arrow at our x/z at height 0 - never body or head content.
-inline void OnWorldTransform(const D3DMATRIX& m, bool boxed) {
+// character_site = the set came from the game's character matrix-set
+// routine (partmap::BODY_ROOT_W_SET_SITE).
+inline void OnWorldTransform(const D3DMATRIX& m, bool boxed, bool character_site) {
     zone = 0;
     body_zone = false;
     if (!valid || boxed)
@@ -210,11 +213,14 @@ inline void OnWorldTransform(const D3DMATRIX& m, bool boxed) {
     else if (d2 < wide_r * wide_r)
         zone = 1;
     // Body root: at the feet, allowing horizontal root motion; the
-    // vertical window excludes the drop shadow (+0.3 units).
+    // vertical window excludes the drop shadow (+0.3 units). Position alone
+    // is not enough: a map piece with its pivot on the floor under the
+    // player passes it too, and would lose every face.
     const float fdy = m._42 - feet[1];
     const float fdx = m._41 - feet[0];
     const float fdz = m._43 - feet[2];
-    body_zone = fdy > -0.15f && fdy < 0.15f && fdx * fdx + fdz * fdz < 4.0f;
+    body_zone = (character_site || !vrmod::config.body_cull_site) &&
+                fdy > -0.15f && fdy < 0.15f && fdx * fdx + fdz * fdz < 4.0f;
 }
 
 inline void OnSetTexture(DWORD stage, const void* texture) {
@@ -276,11 +282,12 @@ inline bool SuppressNow() {
 
 // True when the current world-space draw is the player body and
 // [vr] body_cull is set (1 culls clockwise faces, 2 counterclockwise).
-// Applied only by the user-pointer draw paths: the body is drawn from
-// CPU-built vertex arrays, while a map piece pivoted under the feet (drawn
-// from vertex buffers) would also pass the position match. The game draws
-// everything with cull mode NONE, so game_cullmode stays valid even though
-// the overlay's state-block restore bypasses it.
+// Applied only by the user-pointer draw paths, which the body always takes.
+// The path does not identify the body: map pieces come from vertex buffers
+// with vertex fog, but from CPU-built arrays with the game's fog
+// emulation - hence the matrix-set routine test in OnWorldTransform. The
+// game draws everything with cull mode NONE, so game_cullmode stays valid
+// even though the overlay's state-block restore bypasses it.
 inline bool BodyCullActive() {
     if (!(valid && body_zone && vrmod::config.body_cull != 0))
         return false;

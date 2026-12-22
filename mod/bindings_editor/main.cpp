@@ -514,11 +514,11 @@ int BuildBindingsPage(HWND page) {
 // GRAPHICCTRL = 9 dwords, SOUNDCTRL = 3 dwords.
 enum { G_TIER = 0, G_ADVANCED = 1, G_SHADOW = 2, G_ENEMY = 3, G_MAP = 4, G_CLIP = 5, G_FOG = 6,
        G_LOWRES = 7, G_FRAMESKIP = 8 };
-// The three presets as option.exe writes them (Normal = the stock
-// install.reg blob). They set dwords 0..7 and leave frame skip (dword 8).
-constexpr DWORD kGraphicsHighEnd[9] = {0, 1, 2, 1, 2, 2, 1, 0, 0};
-constexpr DWORD kGraphicsNormal[9] = {1, 0, 0, 0, 1, 1, 1, 0, 0};
-constexpr DWORD kGraphicsLowEnd[9] = {2, 0, 0, 0, 0, 0, 1, 0, 0};
+// The three presets of option.exe, except for the fog: vertex fog here,
+// pixel fog (1) there. They set dwords 0..7 and leave frame skip (dword 8).
+constexpr DWORD kGraphicsHighEnd[9] = {0, 1, 2, 1, 2, 2, 0, 0, 0};
+constexpr DWORD kGraphicsNormal[9] = {1, 0, 0, 0, 1, 1, 0, 0, 0};
+constexpr DWORD kGraphicsLowEnd[9] = {2, 0, 0, 0, 0, 0, 0, 0, 0};
 // The mod's fresh-key default, as in common/registry_seed.h: custom tier,
 // advanced off, shadow Low, enemy High, map Medium, clip Far (2, the stock
 // maximum), vertex fog, low-res off, frame skip 0.
@@ -722,7 +722,7 @@ int BuildGamePage(HWND page) {
     // Graphics group
     const int gy = y;
     int yy = gy + 22;
-    const char* presets[] = {"High End", "Normal (stock)", "Low End", "Custom"};
+    const char* presets[] = {"High End", "Normal", "Low End", "Custom"};
     MakeLabel(page, "Preset", X0, yy + 3, LBL, 18, g_font);
     g_g_preset = MakeDropList(page, ID_G_PRESET, X0 + LBL, yy, CTL, presets, 4);
     MakeLabel(page, "Fills the fields below, except frame skip",

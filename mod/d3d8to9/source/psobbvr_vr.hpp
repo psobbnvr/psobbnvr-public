@@ -129,6 +129,12 @@ struct Config {
     // The launch preflight refuses an OpenXR runtime that is not SteamVR
     // (untested elsewhere). 1 = start anyway, logged.
     bool allow_any_runtime = false;
+    // OpenXR backend: put a small, fully transparent quad first in the
+    // frame's layer list whenever quads follow the world layer. Wine's
+    // OpenXR bridge corrupts quads that follow a projection layer at the
+    // head of the list. 0 = never, 1 = under Wine / Proton only, 2 = on
+    // any system.
+    int layer_pad = 1;
     // Show a message box when VR fails to start at launch. 0 = log only
     // and run flat; the PSOBBVR_QUIET environment variable also suppresses
     // it.
@@ -342,6 +348,9 @@ struct Config {
     // so the torso interior vanishes when looking down through it: 0 =
     // off, 1 = cull clockwise, 2 = cull counterclockwise.
     int body_cull = 1;
+    // Only draws placed by the game's character matrix-set routine count as
+    // the body; false = anything placed at the feet.
+    bool body_cull_site = true;
     // Developer-build one-shot request, consumed by trim::OnFrame (the
     // developer tools cannot include the trim header - include cycle).
     bool trim_reset_pending = false;
@@ -874,6 +883,9 @@ void LoadConfig();
 // Launch-time VR failure report (psobbvr_vr_openvr.cpp): always logs;
 // shows the message box unless vr_fail_message=0 or PSOBBVR_QUIET.
 void ReportLaunchFailure(const char* error);
+// The Wine version string when the game runs under Wine or Proton,
+// nullptr on Windows (psobbvr_vr_openvr.cpp).
+const char* WineVersion();
 
 // ---- hand-bone world matrices ------------------------------------------
 // The raw first matrix of the held-weapon draw bracket is the hand bone's
@@ -1079,6 +1091,7 @@ public:
     // amplitude 0..1. No-op without haptics or while unfocused.
     virtual void HapticPulse(int /*hand*/, float /*seconds*/,
                              float /*amplitude*/) {}
+
 
     // Tuning readout (psobbvr_hotkeys.hpp): two short text lines on a small
     // head-locked quad for `seconds`; re-calling replaces the text and

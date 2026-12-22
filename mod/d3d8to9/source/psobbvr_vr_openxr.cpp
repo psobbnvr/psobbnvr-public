@@ -114,11 +114,16 @@ public:
         HKEY key = nullptr;
         if (RegOpenKeyExA(HKEY_LOCAL_MACHINE, "SOFTWARE\\Khronos\\OpenXR\\1", 0,
                           KEY_READ | KEY_WOW64_32KEY, &key) != ERROR_SUCCESS) {
-            Fail(error, error_len,
-                 "No 32-bit OpenXR runtime is registered on this PC. Install "
-                 "or update SteamVR (2.17 or later - the current stable "
-                 "release is fine) and accept its 'set as OpenXR runtime' "
-                 "prompt, or set it in SteamVR Settings > OpenXR.");
+            if (WineVersion() != nullptr)
+                Fail(error, error_len,
+                     "No 32-bit OpenXR runtime is registered in this Wine / "
+                     "Proton prefix.");
+            else
+                Fail(error, error_len,
+                     "No 32-bit OpenXR runtime is registered on this PC. "
+                     "Install or update SteamVR (2.17 or later - the current "
+                     "stable release is fine) and accept its 'set as OpenXR "
+                     "runtime' prompt, or set it in SteamVR Settings > OpenXR.");
             return false;
         }
         // Log the registered 32-bit runtime before touching it: the Meta
@@ -145,7 +150,15 @@ public:
         // before xrEnumerateInstanceExtensionProperties too (the loader
         // maps the runtime DLL for it). A 32-bit Toolhelp snapshot lists
         // 64-bit processes by name.
-        {
+        //
+        // Not under Wine / Proton: SteamVR's server is a native Linux
+        // process there, never in Wine's process list, so the check could
+        // only fail. A SteamVR that is not running shows up as a failed
+        // xrCreateInstance instead.
+        if (const char* wine = WineVersion()) {
+            diag::Log("openxr: running under Wine %s - the SteamVR process "
+                      "check is skipped", wine);
+        } else {
             const int running = ProcessRunning("vrserver.exe");
             if (running == 0) {
                 Fail(error, error_len,
@@ -256,6 +269,10 @@ public:
             diag::Log("openxr: compositor accepts up to %u layers per frame "
                       "(we submit at most %u)",
                       runtime_max_layers_, kMaxSubmitLayers);
+            diag::Log("openxr: layer structure sizes in this build: world "
+                      "(projection) %u bytes, panel (quad) %u bytes",
+                      (unsigned)sizeof(XrCompositionLayerProjection),
+                      (unsigned)sizeof(XrCompositionLayerQuad));
         }
 
         // D3D11 device on the adapter the runtime demands (LUID-matched).
@@ -462,10 +479,10 @@ public:
     }
 
     // Every layer SubmitFrame can submit in one frame, worst case, in
-    // submission order (bottom to top): the menu below-quad, the projection
-    // layer, the HUD quad (or the menu above-quad, the same layer), the
-    // tuning readout, the teleport list, one quad per panel slot, and the
-    // two hand rays.
+    // submission order (bottom to top): the menu below-quad or the padding
+    // quad (never both), the projection layer, the HUD quad (or the menu
+    // above-quad, the same layer), the tuning readout, the teleport list,
+    // one quad per panel slot, and the two hand rays.
     static constexpr uint32_t kMaxSubmitLayers = 5 + kPanelSlots + 2;
 
     bool SubmitFrame() override {
@@ -510,6 +527,8 @@ public:
         layer.viewCount = 2;
         layer.views = proj_views;
         const XrCompositionLayerBaseHeader* layers[kMaxSubmitLayers] = {};
+        // What each submitted layer is, for the submit log.
+        const char* layer_names[kMaxSubmitLayers] = {};
         uint32_t layer_count = 0;
         // Bounded by the array and by the runtime's limit; a layer past
         // either is dropped (the topmost go first) and logged once rather
@@ -518,8 +537,9 @@ public:
             (runtime_max_layers_ != 0 && runtime_max_layers_ < kMaxSubmitLayers)
                 ? runtime_max_layers_
                 : kMaxSubmitLayers;
-        auto add_layer = [&](const void* l) {
+        auto add_layer = [&](const void* l, const char* name) {
             if (layer_count < layer_cap) {
+                layer_names[layer_count] = name;
                 layers[layer_count++] = (const XrCompositionLayerBaseHeader*)l;
                 return;
             }
@@ -558,13 +578,13 @@ public:
             // span, so 3D content between the layers reads in front of the
             // backdrop and behind the UI, matching the compositing order.
             PlaceMenuQuad(below, config.menu_below_distance_m);
-            add_layer(&below);
+            add_layer(&below, "menu backdrop");
         }
 
         if (menu_frame)
             layer.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
         if (render_views_valid_)
-            add_layer(&layer);
+            add_layer(&layer, "world");
 
         // The HUD texture as its own quad layer above the world layer,
         // repositioned by the compositor every display refresh (a baked HUD
@@ -627,7 +647,7 @@ public:
                                   tanf(config.hud_width_deg * (3.14159265f / 360.0f));
                 quad.size.height = quad.size.width * (480.0f / 640.0f);
             }
-            add_layer(&quad);
+            add_layer(&quad, menu_frame ? "menu" : "hud");
         }
 
         // Tuning readout (ShowTuneText): a small head-locked quad below the
@@ -655,7 +675,7 @@ public:
                 tune.size.width = 0.62f;
                 tune.size.height =
                     0.62f * (float)kTuneHeight / (float)kTuneWidth;
-                add_layer(&tune);
+                add_layer(&tune, "tuning readout");
             }
         }
 
@@ -677,7 +697,7 @@ public:
             tele.pose.position = {0.0f, -0.05f, -1.1f};
             tele.size.width = 0.55f;
             tele.size.height = 0.55f * (float)kTeleHeight / (float)kTeleWidth;
-            add_layer(&tele);
+            add_layer(&tele, "teleport list");
         }
 
         // Panels (ShowPanel): quads at the pose their owner gave, composited
@@ -706,7 +726,7 @@ public:
             panel.pose = p.pose;
             panel.size.width = p.width_m;
             panel.size.height = p.width_m * (float)p.height / (float)p.width;
-            add_layer(&panel);
+            add_layer(&panel, PanelName(slot));
         }
 
         // The keyboard's hand rays (SetPanelRay): one thin quad per hand
@@ -730,8 +750,41 @@ public:
                 q.pose = ray_pose_[h];
                 q.size.width = ray_width_[h];
                 q.size.height = ray_length_[h];
-                add_layer(&q);
+                add_layer(&q, h == 0 ? "left beam" : "right beam");
             }
+        }
+
+        // The padding quad. Wine's OpenXR bridge copies the layer list for
+        // the host runtime and sizes every layer's copy from the FIRST
+        // layer's type. With the projection layer first (the smaller
+        // structure), each quad after it overruns its copy and overwrites
+        // the pose of the quad before it, and the runtime rejects the whole
+        // frame with XR_ERROR_POSE_INVALID. A quad first makes every copy
+        // quad-sized, so a small, fully transparent quad goes ahead of the
+        // world layer whenever quads follow it. It is drawn below the world
+        // layer and shows nothing.
+        XrCompositionLayerQuad pad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+        if (PadWanted() && layer_count >= 2 && layer_count < layer_cap &&
+            layers[0]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION &&
+            EnsurePadTexture() &&
+            CopyIntoSwapchain(pad_swapchain_, pad_swapchain_image_, pad_texture_)) {
+            pad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+            pad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+            pad.subImage.swapchain = pad_swapchain_;
+            pad.subImage.imageRect = {
+                {0, 0}, {(int32_t)kPadSize, (int32_t)kPadSize}};
+            // Head-locked, 1 cm across, 1 m straight ahead.
+            pad.space = view_space_;
+            pad.pose.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+            pad.pose.position = {0.0f, 0.0f, -1.0f};
+            pad.size.width = pad.size.height = 0.01f;
+            for (uint32_t i = layer_count; i > 0; i--) {
+                layers[i] = layers[i - 1];
+                layer_names[i] = layer_names[i - 1];
+            }
+            layers[0] = (const XrCompositionLayerBaseHeader*)&pad;
+            layer_names[0] = "padding";
+            layer_count++;
         }
 
         XrFrameEndInfo end = {XR_TYPE_FRAME_END_INFO};
@@ -740,6 +793,7 @@ public:
         end.layerCount = layer_count;
         end.layers = layers;
         const XrResult xr = xrEndFrame(session_, &end);
+        LogSubmit(xr, layers, layer_names, layer_count);
         if (XR_FAILED(xr)) {
             if (xr != last_submit_error_) {
                 last_submit_error_ = xr;
@@ -973,6 +1027,7 @@ public:
             pulse_end_[h] = end;
         pulse_live_[h] = true;
     }
+
 
     // Tuning readout (psobbvr_hotkeys.hpp): rasterize two text lines into
     // a small texture shown as a head-locked quad below the HUD for
@@ -1213,6 +1268,72 @@ public:
             }
         }
         return true;
+    }
+
+    // Whether SubmitFrame puts the padding quad first ([vr] layer_pad:
+    // 0 never, 1 under Wine / Proton, 2 on any system).
+    static bool PadWanted() {
+        return config.layer_pad >= 2 ||
+               (config.layer_pad == 1 && WineVersion() != nullptr);
+    }
+
+    // The padding quad's image: kPadSize square, every pixel zero (clear
+    // under straight and premultiplied alpha alike). Built once, lazily,
+    // with its own quad swapchain; a failure is logged once and not
+    // retried.
+    static constexpr UINT kPadSize = 16;
+    bool EnsurePadTexture() {
+        if (pad_texture_ != nullptr && pad_swapchain_ != XR_NULL_HANDLE)
+            return true;
+        if (pad_failed_ || !ready_ || d3d11_device_ == nullptr ||
+            swapchain_format_ == 0)
+            return false;
+        if (pad_swapchain_ == XR_NULL_HANDLE &&
+            !CreateOneSwapchain(kPadSize, kPadSize, pad_swapchain_,
+                                pad_swapchain_image_, pad_swapchain_image_count_)) {
+            pad_failed_ = true;
+            diag::Log("openxr: padding quad swapchain creation failed - the "
+                      "layer list goes out without it");
+            return false;
+        }
+        if (pad_texture_ == nullptr) {
+            static const uint32_t px[kPadSize * kPadSize] = {};
+            D3D11_TEXTURE2D_DESC desc = {};
+            desc.Width = kPadSize;
+            desc.Height = kPadSize;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = (DXGI_FORMAT)swapchain_format_;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            D3D11_SUBRESOURCE_DATA init = {px, kPadSize * 4, 0};
+            if (FAILED(d3d11_device_->CreateTexture2D(&desc, &init, &pad_texture_))) {
+                pad_texture_ = nullptr;
+                pad_failed_ = true;
+                diag::Log("openxr: padding quad texture creation failed - the "
+                          "layer list goes out without it");
+                return false;
+            }
+        }
+        diag::Log("openxr: padding quad ready (%ux%u, transparent) - it goes "
+                  "first in the layer list when panels follow the world layer",
+                  kPadSize, kPadSize);
+        return true;
+    }
+
+    void ReleasePad() {
+        if (pad_swapchain_ != XR_NULL_HANDLE) {
+            xrDestroySwapchain(pad_swapchain_);
+            pad_swapchain_ = XR_NULL_HANDLE;
+        }
+        pad_swapchain_image_count_ = 0;
+        memset(pad_swapchain_image_, 0, sizeof(pad_swapchain_image_));
+        if (pad_texture_ != nullptr) {
+            pad_texture_->Release();
+            pad_texture_ = nullptr;
+        }
+        pad_failed_ = false;
     }
 
     void ReleaseRays() {
@@ -1596,14 +1717,28 @@ private:
             XrHapticActionInfo hai = {XR_TYPE_HAPTIC_ACTION_INFO};
             hai.action = act_haptic_;
             hai.subactionPath = hand_path_[h];
-            xrStopHapticFeedback(session_, &hai);
+            NoteHapticResult("stop", h, xrStopHapticFeedback(session_, &hai));
             pulse_live_[h] = false;
         }
     }
 
-    void Pulse(int hand, XrDuration duration_ns, float amplitude) {
-        if (!actions_ready_)
+    // A vibrate or stop the runtime did not take is logged, the first
+    // HAPTIC_REFUSALS_LOGGED of them.
+    static constexpr int HAPTIC_REFUSALS_LOGGED = 20;
+    int haptic_refusals_ = 0;
+    void NoteHapticResult(const char* what, int hand, XrResult r) {
+        if (r == XR_SUCCESS || haptic_refusals_ >= HAPTIC_REFUSALS_LOGGED)
             return;
+        haptic_refusals_++;
+        diag::Log("haptics: %s on the %s hand returned %d%s", what,
+                  hand ? "right" : "left", (int)r,
+                  haptic_refusals_ == HAPTIC_REFUSALS_LOGGED
+                      ? " (no further ones are logged)" : "");
+    }
+
+    XrResult Pulse(int hand, XrDuration duration_ns, float amplitude) {
+        if (!actions_ready_)
+            return XR_ERROR_RUNTIME_FAILURE;
         XrHapticVibration vib = {XR_TYPE_HAPTIC_VIBRATION};
         vib.duration = duration_ns;
         vib.frequency = XR_FREQUENCY_UNSPECIFIED;
@@ -1611,8 +1746,10 @@ private:
         XrHapticActionInfo hai = {XR_TYPE_HAPTIC_ACTION_INFO};
         hai.action = act_haptic_;
         hai.subactionPath = hand_path_[hand & 1];
-        xrApplyHapticFeedback(session_, &hai,
-                              reinterpret_cast<XrHapticBaseHeader*>(&vib));
+        const XrResult r = xrApplyHapticFeedback(
+            session_, &hai, reinterpret_cast<XrHapticBaseHeader*>(&vib));
+        NoteHapticResult("vibrate", hand & 1, r);
+        return r;
     }
 
     void SyncActions() {
@@ -2048,6 +2185,118 @@ private:
         q.size.height = q.size.width * (480.0f / 640.0f);
     }
 
+    const char* SpaceName(XrSpace space) const {
+        return space == local_space_     ? "tracking"
+             : space == view_space_      ? "head"
+             : space == grip_space_[0]   ? "left grip"
+             : space == grip_space_[1]   ? "right grip"
+                                         : "other";
+    }
+
+    // The submit log: the frame's layer list and xrEndFrame's result,
+    // written when either changes. One summary line per change, and every
+    // layer's fields the first time a given list / result pair is seen.
+    // Bounded per launch, so a list that flips every frame cannot fill the
+    // log.
+    static constexpr uint32_t kSubmitSeenMax = 48;
+    static constexpr uint32_t kSubmitSummaryMax = 400;
+    void LogSubmit(XrResult xr, const XrCompositionLayerBaseHeader* const* layers,
+                   const char* const* names, uint32_t count) {
+        char list[200] = "";
+        size_t used = 0;
+        for (uint32_t i = 0; i < count; i++) {
+            const int n = _snprintf_s(list + used, sizeof(list) - used, _TRUNCATE,
+                                      "%s%s", i != 0 ? ", " : "", names[i]);
+            if (n < 0)
+                break;
+            used += (size_t)n;
+        }
+        if (xr == logged_submit_result_ && strcmp(list, logged_layer_list_) == 0) {
+            submit_run_frames_++;
+            return;
+        }
+        // FNV-1a over the list and the result: the key of this pair.
+        uint32_t key = 2166136261u;
+        for (const char* p = list; *p != 0; p++)
+            key = (key ^ (uint8_t)*p) * 16777619u;
+        key = (key ^ (uint32_t)xr) * 16777619u;
+        bool seen = false;
+        for (uint32_t i = 0; i < submit_seen_count_; i++)
+            seen = seen || submit_seen_[i] == key;
+        const bool detail = !seen && submit_seen_count_ < kSubmitSeenMax;
+        if (detail)
+            submit_seen_[submit_seen_count_++] = key;
+        const uint32_t held = submit_run_frames_;
+        strcpy_s(logged_layer_list_, list);
+        logged_submit_result_ = xr;
+        submit_run_frames_ = 1;
+        if (!detail) {
+            if (submit_summary_lines_ >= kSubmitSummaryMax)
+                return;
+            if (++submit_summary_lines_ == kSubmitSummaryMax)
+                diag::Log("openxr: frame submit: %u repeat changes logged - "
+                          "from here only a list / result pair not seen "
+                          "before is logged", kSubmitSummaryMax);
+        }
+        char result_name[XR_MAX_RESULT_STRING_SIZE] = "?";
+        xrResultToString(instance_, xr, result_name);
+        diag::Log("openxr: frame submit %s (%d) with %u layer(s): %s (the list "
+                  "and result before this held for %u frames)",
+                  result_name, (int)xr, count, count != 0 ? list : "none", held);
+        if (!detail)
+            return;
+        for (uint32_t i = 0; i < count; i++) {
+            const XrCompositionLayerBaseHeader* h = layers[i];
+            if (h->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+                const XrCompositionLayerProjection* p =
+                    (const XrCompositionLayerProjection*)h;
+                diag::Log("openxr:   layer %u %s: projection, flags 0x%X, %s space, "
+                          "%u views",
+                          i, names[i], (unsigned)p->layerFlags, SpaceName(p->space),
+                          p->viewCount);
+                for (uint32_t v = 0; v < p->viewCount; v++) {
+                    const XrCompositionLayerProjectionView& pv = p->views[v];
+                    diag::Log("openxr:     view %u: swapchain 0x%llX, rect %d,%d "
+                              "%dx%d, array index %u, position %.3f %.3f %.3f, "
+                              "rotation %.4f %.4f %.4f %.4f, fov %.3f %.3f %.3f %.3f",
+                              v, (unsigned long long)pv.subImage.swapchain,
+                              pv.subImage.imageRect.offset.x,
+                              pv.subImage.imageRect.offset.y,
+                              pv.subImage.imageRect.extent.width,
+                              pv.subImage.imageRect.extent.height,
+                              pv.subImage.imageArrayIndex,
+                              pv.pose.position.x, pv.pose.position.y,
+                              pv.pose.position.z,
+                              pv.pose.orientation.x, pv.pose.orientation.y,
+                              pv.pose.orientation.z, pv.pose.orientation.w,
+                              pv.fov.angleLeft, pv.fov.angleRight,
+                              pv.fov.angleUp, pv.fov.angleDown);
+                }
+            } else if (h->type == XR_TYPE_COMPOSITION_LAYER_QUAD) {
+                const XrCompositionLayerQuad* q = (const XrCompositionLayerQuad*)h;
+                const XrQuaternionf& o = q->pose.orientation;
+                diag::Log("openxr:   layer %u %s: quad, flags 0x%X, %s space, eyes "
+                          "%d, swapchain 0x%llX, rect %d,%d %dx%d, array index %u, "
+                          "position %.3f %.3f %.3f, rotation %.4f %.4f %.4f %.4f "
+                          "(length %.4f), size %.4f x %.4f m",
+                          i, names[i], (unsigned)q->layerFlags, SpaceName(q->space),
+                          (int)q->eyeVisibility,
+                          (unsigned long long)q->subImage.swapchain,
+                          q->subImage.imageRect.offset.x,
+                          q->subImage.imageRect.offset.y,
+                          q->subImage.imageRect.extent.width,
+                          q->subImage.imageRect.extent.height,
+                          q->subImage.imageArrayIndex,
+                          q->pose.position.x, q->pose.position.y, q->pose.position.z,
+                          o.x, o.y, o.z, o.w,
+                          sqrtf(o.x * o.x + o.y * o.y + o.z * o.z + o.w * o.w),
+                          q->size.width, q->size.height);
+            } else {
+                diag::Log("openxr:   layer %u %s: type %d", i, names[i], (int)h->type);
+            }
+        }
+    }
+
     // End the open frame submitting nothing (keeps wait/begin/end paired
     // when a frame can't be filled).
     bool EndFrameEmpty() {
@@ -2208,6 +2457,7 @@ private:
         tele_visible_ = false;
         for (int slot = 0; slot < kPanelSlots; slot++)
             ReleasePanel(slot);
+        ReleasePad();
     }
 
     void ReleaseEyeTextures() {
@@ -2343,6 +2593,13 @@ private:
     bool ray_visible_[2] = {};
     XrPosef ray_pose_[2] = {};
     float ray_length_[2] = {}, ray_width_[2] = {};
+    // The padding quad (EnsurePadTexture): a transparent image and its
+    // quad swapchain.
+    XrSwapchain pad_swapchain_ = XR_NULL_HANDLE;
+    ID3D11Texture2D* pad_swapchain_image_[8] = {};  // runtime-owned
+    uint32_t pad_swapchain_image_count_ = 0;
+    ID3D11Texture2D* pad_texture_ = nullptr;
+    bool pad_failed_ = false;
 
     // In-headset tuning readout (ShowTuneText): our own CPU-written
     // texture + the quad swapchain it is copied into; the quad shows
@@ -2399,6 +2656,15 @@ private:
     bool aim_pose_valid_[2] = {};
 
     XrResult last_submit_error_ = XR_SUCCESS;
+    // The submit log's state (LogSubmit): the last list and result logged,
+    // how many frames they have held, the pairs already logged in full and
+    // the count of repeat lines.
+    XrResult logged_submit_result_ = XR_SUCCESS;
+    char logged_layer_list_[200] = "";
+    uint32_t submit_run_frames_ = 0;
+    uint32_t submit_seen_[kSubmitSeenMax] = {};
+    uint32_t submit_seen_count_ = 0;
+    uint32_t submit_summary_lines_ = 0;
     uint32_t submit_count_ = 0;
     DWORD submit_window_start_ = 0;
     // The runtime's composition layer limit (XrSystemGraphicsProperties;

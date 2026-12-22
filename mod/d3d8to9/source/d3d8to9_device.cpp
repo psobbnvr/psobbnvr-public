@@ -1039,7 +1039,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetTransform(D3DTRANSFORMSTATETYPE St
 		// psobbvr: Boxed = the minimap radar, whose player arrows must not
 		// read as our own body (psobbvr_partmap.hpp arm hide).
 		const bool Boxed = stereo::GameViewportIsBoxed();
-		trim::OnWorldTransform(*pMatrix, Boxed);
+		trim::OnWorldTransform(*pMatrix, Boxed,
+			reinterpret_cast<uintptr_t>(_ReturnAddress()) == partmap::BODY_ROOT_W_SET_SITE);
 		// psobbvr: arm hide, head height and the part census - full matrix
 		// + the game's call site (psobbvr_partmap.hpp).
 		partmap::OnWorldTransform(*pMatrix, _ReturnAddress(), Boxed);

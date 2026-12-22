@@ -2,6 +2,13 @@
 
 Tester-facing notes per release. Newest first.
 
+## 0.7.0-beta (2026-12-22)
+
+- Linux: the mod now runs under Proton with SteamVR (Proton 11.0-3 or later, `PROTON_USE_WOW64=1` in the launch options; the full setup is in the README). Not officially supported; tested on one system.
+- Fixed parts of the room disappearing at certain spots in Pioneer 2 when the game's *Fog effect* option is set to *Fog emulation*.
+- The *Fog emulation* option now sends all calculations to the GPU. Original behavior uses the CPU which, in VR, causes performance degradation.
+- The Options program's graphics presets now use *Vertex fog* instead of *Pixel fog*.
+
 ## 0.6.0-beta (2026-11-20)
 
 - IK Arms enabled by default.

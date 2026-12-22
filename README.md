@@ -22,6 +22,7 @@ If you encounter any issues, please feel free to file a bug report
 - [Requirements](#requirements)
 - [Install](#install)
 - [Playing on PSOBB.io](#playing-on-psobbio)
+- [Playing on Linux](#playing-on-linux)
 - [Controls](#controls)
 - [Settings](#settings)
 - [Troubleshooting](#troubleshooting)
@@ -51,8 +52,8 @@ The mod has no network code of its own: every action goes through the game's own
 
 ## Requirements
 
-- **Windows 10 or 11.** Linux (Proton) is not supported: the game is a
-  32-bit program and Proton currently has no 32-bit OpenXR bridge.
+- **Windows 10+** or **Linux** (see
+  [Playing on Linux](#playing-on-linux)).
 - **A Tethealla-based Blue Burst client**: the English v12513 client
   (PSOBB.io's client is built on it).
 - **SteamVR 2.17 or later.** It includes 32-bit OpenXR support.
@@ -121,6 +122,45 @@ Good to know:
 - Set **graphics detail and sound** in the PSOBB.io launcher. Each launch
   through the launcher copies those over the Options program's **Game
   options** page.
+- Set **Fog Emulation** to **Off** in the launcher; VR was tuned with
+  that setting.
+- HD HUD mods need an up-to-date PSOBB.io client. On older ones the
+  game crashes while loading, with or without this mod.
+
+## Playing on Linux
+
+Mod is playable on Linux via Proton as of 0.7.0-beta.  Proton 11.0-3+ is 
+required as it adds support for 32-bit OpenXR Runtimes.
+
+These steps assume that PSOBB.io, installed with its own Linux installer,
+already runs from Steam, and that your headset works in SteamVR.
+
+1. In Steam, switch both "PSOBB IO" and "PSOBB Settings" to Proton 11.0-3
+   or later (Properties → Compatibility). The installer picks Proton 10,
+   which can't run the mod in VR.
+2. Add `PROTON_USE_WOW64=1` to the front of the launch options for
+   "PSOBB IO" and leave the rest as it is.
+3. Open "PSOBB Settings" and turn **Frame Generation** off.
+4. In `~/Games/PSOBBIO`, back up `d3d8.dll`, then unzip the mod there.
+5. Start SteamVR and set it as the OpenXR runtime (SteamVR Settings →
+   OpenXR). Wait for the headset, then start **"PSOBB IO"** from Steam.
+   Don't launch the game from "PSOBB Settings": the mod won't load.
+
+**If the game hitches while the SteamVR dashboard is smooth,** SteamVR
+may have turned async reprojection off. Close SteamVR, add
+`"enableLinuxVulkanAsync": true` to the `steamvr` section of
+`~/.local/share/Steam/config/steamvr.vrsettings`, and start it again.
+
+**Options program:** add `psobbvr_options.exe` to Steam as a non-Steam
+game with the same Proton version, and copy the launch options from
+"PSOBB Settings". If you open it with a double-click, its Game options
+page won't reach the game.
+
+**Other clients (untested):** add `psobb.exe` to Steam as a non-Steam
+game with Proton 11.0-3 or later and the launch options
+`PROTON_USE_WOW64=1 WINEDLLOVERRIDES="d3d8=n;dinput8=n,b" %command%`.
+
+0.6.0-beta and earlier stop with "SteamVR not running".
 
 ## Controls
 
