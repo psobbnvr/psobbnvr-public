@@ -163,6 +163,7 @@ HRESULT STDMETHODCALLTYPE Direct3DTexture8::GetLevelDesc(UINT Level, D3DSURFACE_
 }
 HRESULT STDMETHODCALLTYPE Direct3DTexture8::GetSurfaceLevel(UINT Level, IDirect3DSurface8 **ppSurfaceLevel)
 {
+	PERF_CALL(CallOther);
 	if (ppSurfaceLevel == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -180,6 +181,14 @@ HRESULT STDMETHODCALLTYPE Direct3DTexture8::GetSurfaceLevel(UINT Level, IDirect3
 }
 HRESULT STDMETHODCALLTYPE Direct3DTexture8::LockRect(UINT Level, D3DLOCKED_RECT *pLockedRect, const RECT *pRect, DWORD Flags)
 {
+	PERF_CALL(CallLock);
+	PERF_NOTE(D3DSURFACE_DESC PerfDesc = {};
+		ProxyInterface->GetLevelDesc(Level, &PerfDesc);
+		perf::NoteWrite(perf::WriteTexture, &PerfMark,
+			perf::TextureBytes(PerfDesc.Format, pRect != nullptr ? pRect->right - pRect->left : PerfDesc.Width,
+				pRect != nullptr ? pRect->bottom - pRect->top : PerfDesc.Height),
+			Flags, _AddressOfReturnAddress(),
+			[&] { return perf::WriteInfo{ PerfDesc.Width, PerfDesc.Height, (DWORD)PerfDesc.Format, (DWORD)PerfDesc.Pool, PerfDesc.Usage }; }));
 	// psobbvr: the game's texture loader (0x8391FA/0x839236) locks mip
 	// level 0 and memcpys the whole mip chain into it at once. That is valid
 	// on D3D8 MANAGED textures, whose system-memory image stores the mips
@@ -248,6 +257,7 @@ HRESULT STDMETHODCALLTYPE Direct3DTexture8::LockRect(UINT Level, D3DLOCKED_RECT 
 }
 HRESULT STDMETHODCALLTYPE Direct3DTexture8::UnlockRect(UINT Level)
 {
+	PERF_CALL(CallLock);
 	// psobbvr: distribute the shadow chain (see LockRect) to the real
 	// per-level surfaces, honoring each level's actual pitch.
 	if (ShadowActive && Level == 0)

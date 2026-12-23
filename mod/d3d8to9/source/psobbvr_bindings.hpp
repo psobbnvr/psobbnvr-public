@@ -9,7 +9,7 @@
 // The chord is decided at the button's press edge: a grip already down
 // makes it a chord for the whole hold; a grip arriving later changes
 // nothing. Hold actions keep their keys down until release; one-shot
-// actions (Tab, hotkeys) press for kOneShotFrames even if released sooner
+// actions (Tab, hotkeys) press for kOneShotTicks even if released sooner
 // (the game needs a full tick). Right-stick flicks are derived buttons -
 // a firm push in one direction presses, near center releases - only with a
 // modifier held (StickIsSelector suppresses the turn, and in menus the
@@ -33,13 +33,13 @@ inline bool initialized = false;
 inline char ini_path[MAX_PATH] = "";
 inline FILETIME ini_write_time = {};
 inline int poll_countdown = 0;
-constexpr int POLL_EVERY_CALLS = 60;  // two mapper calls per 30 Hz tick ~ 1 s
+constexpr int POLL_EVERY_TICKS = 30;  // 1 s
 
 // Per-button runtime state.
 inline bool prev[bindcore::BTN_COUNT] = {};
 inline int latched[bindcore::BTN_COUNT] = {-1, -1, -1, -1, -1, -1, -1,
                                             -1, -1, -1, -1, -1, -1, -1};  // table index held since press
-inline int shot_frames[bindcore::BTN_COUNT] = {};
+inline int shot_ticks[bindcore::BTN_COUNT] = {};  // game ticks left of a one-shot press
 inline int shot_binding[bindcore::BTN_COUNT] = {};
 inline int flick_dir = -1;                     // latched BTN_RSTICK_* or -1
 inline bool flick_live = false;                // the latched push may press a flick button
@@ -54,9 +54,10 @@ inline bool (*hotkey_press)(int action, unsigned char key) = nullptr;
 // bare Right (next tab), and the right stick keeps turning. Cleared when
 // focus returns to the field, after a short grace.
 inline bool quick_menu_open = false;
-inline int quick_menu_grace = 0;               // mapper calls left before the field flag may clear the latch
-inline int quick_cycle_frames = 0;             // a next-tab Right press in flight
-constexpr int kQuickMenuGraceCalls = 30;       // ~0.5 s at two mapper calls per 30 Hz tick
+inline int quick_menu_grace = 0;               // game ticks left before the field flag may clear the latch
+inline int quick_cycle_ticks = 0;              // game ticks left of a next-tab Right press
+constexpr int kQuickMenuGraceTicks = 15;       // 0.5 s
+constexpr int kQuickCycleTicks = 1;            // read down once, from the tick after the chord
 constexpr float STICK_FIRM = 0.6f;             // flick press threshold
 constexpr float STICK_CENTER = 0.35f;          // flick release threshold
 
@@ -64,7 +65,7 @@ inline void Reset() {
     for (int i = 0; i < bindcore::BTN_COUNT; i++) {
         prev[i] = false;
         latched[i] = -1;
-        shot_frames[i] = 0;
+        shot_ticks[i] = 0;
         shot_binding[i] = -1;
     }
     flick_dir = -1;
@@ -143,14 +144,14 @@ inline void Load(const char* why) {
     wheelconfig::Load(ini_path, why);
 }
 
-// Once per mapper call, with or without controller input: lazy first
+// Once per game tick, with or without controller input: lazy first
 // load, then the write-time poll.
 inline void Poll() {
     if (!initialized) {
         Load("startup");
         return;
     }
-    if (++poll_countdown < POLL_EVERY_CALLS)
+    if (++poll_countdown < POLL_EVERY_TICKS)
         return;
     poll_countdown = 0;
     FILETIME ft = {};
@@ -233,9 +234,9 @@ inline void Evaluate(const bool now[bindcore::BTN_COUNT], unsigned held_mods,
             diag::Log("bindings: quick menu closed (focus back to field)");
         }
     }
-    const bool cycling = quick_cycle_frames > 0;
+    const bool cycling = quick_cycle_ticks > 0;
     if (cycling) {
-        quick_cycle_frames--;
+        quick_cycle_ticks--;
         add(K_RIGHT);
     }
     for (int b = 0; b < BTN_COUNT; b++) {
@@ -247,12 +248,12 @@ inline void Evaluate(const bool now[bindcore::BTN_COUNT], unsigned held_mods,
                 const int fidx = Match(table, b, held_mods, false);
                 if (IsQuickMenuChord(fidx)) {
                     idx = -1;
-                    quick_cycle_frames = kOneShotFrames;
+                    quick_cycle_ticks = kQuickCycleTicks;
                     diag::Log("bindings: quick menu next tab (Right)");
                 }
             } else if (!menu_mode && IsQuickMenuChord(idx)) {
                 quick_menu_open = true;
-                quick_menu_grace = kQuickMenuGraceCalls;
+                quick_menu_grace = kQuickMenuGraceTicks;
                 diag::Log("bindings: quick menu opened - chord again = next tab, "
                           "stick keeps turning");
             }
@@ -265,7 +266,7 @@ inline void Evaluate(const bool now[bindcore::BTN_COUNT], unsigned held_mods,
                         hotkey_press(bd.action, ad.keys[0])) {
                         // armed by the controller - no key press now
                     } else {
-                        shot_frames[b] = kOneShotFrames;
+                        shot_ticks[b] = kOneShotTicks;
                         shot_binding[b] = idx;
                     }
                 }
@@ -291,9 +292,9 @@ inline void Evaluate(const bool now[bindcore::BTN_COUNT], unsigned held_mods,
                     ctrl_held = true;
             }
         }
-        if (shot_frames[b] > 0 && shot_binding[b] >= 0 &&
+        if (shot_ticks[b] > 0 && shot_binding[b] >= 0 &&
             shot_binding[b] < table.count) {
-            shot_frames[b]--;
+            shot_ticks[b]--;
             const ActionDef& ad = kActions[table.b[shot_binding[b]].action];
             for (int k = 0; k < ad.nkeys; k++)
                 add(ad.keys[k]);

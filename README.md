@@ -13,6 +13,7 @@ The mod aims to create a mostly vanilla PSO experience, while adding a few featu
 - Technique aiming for targeted techniques
 - Spell wheel: a ring of your techniques (or traps) at your hand, set up per character
 - On-screen keyboard
+- Smooth motion (experimental, off by default): extra frames between the game's 30 per second, for the camera, your hands and arms, and enemies and NPCs
 
 **Status: beta.** Expect minor visual issues.  The alpha version was in play testing for a few weeks, so most of the major bugs have been worked out.  
 If you encounter any issues, please feel free to file a bug report
@@ -21,10 +22,12 @@ If you encounter any issues, please feel free to file a bug report
 - [Where you can play](#where-you-can-play)
 - [Requirements](#requirements)
 - [Install](#install)
+- [Playing without VR](#playing-without-vr)
 - [Playing on PSOBB.io](#playing-on-psobbio)
 - [Playing on Linux](#playing-on-linux)
 - [Controls](#controls)
 - [Settings](#settings)
+  - [Smooth motion](#smooth-motion)
 - [Troubleshooting](#troubleshooting)
 - [Reporting a bug](#reporting-a-bug)
 - [Uninstall](#uninstall)
@@ -62,9 +65,14 @@ The mod has no network code of its own: every action goes through the game's own
   back to its own runtime when it updates; the mod checks at every launch
   and tells you if that happened.
 - **Quest headsets:** connect through **Steam Link** (the Steam Link app
-  on the headset). Link cable, Air Link and Virtual Desktop also work, as
-  long as SteamVR is the OpenXR runtime (Virtual Desktop: pick SteamVR,
-  not VDXR, in its streaming settings).
+  on the headset). Link cable and Air Link also work, as long as SteamVR
+  is the OpenXR runtime.
+- **Virtual Desktop:** the mod also starts on Virtual Desktop's own OpenXR
+  runtime (VDXR), which it uses by default; SteamVR is not needed then.
+  This is new and not yet tested on a real headset, so please tell us how
+  it goes. If something looks or feels wrong, update Virtual Desktop to
+  1.34.22 or later and set **Preferred OpenXR Runtime** to **SteamVR** in
+  the settings of the Virtual Desktop Streamer app on your PC.
 - **Laptops with two graphics chips:** before the first launch, tell
   Windows to run the game on the dedicated GPU: Windows Settings →
   System → Display → Graphics → add `psobb.exe` → Options → "High
@@ -84,6 +92,8 @@ Other controllers (Index, Pico) get SteamVR's automatic mapping from the Quest l
 2. Unzip all of them into your game folder, next to `psobb.exe`. If the
    folder already has a `d3d8.dll` or `dinput8.dll` (a graphics or
    widescreen patch), back it up first: the mod's files replace them.
+   Rename that `d3d8.dll` to `d3d8-original.dll` and the game can still
+   use it when you [play without VR](#playing-without-vr).
 3. Start SteamVR with the headset connected (on Quest, with Steam Link
    running), then launch the game the way you normally do.
 
@@ -98,32 +108,46 @@ default from `psobbvr-defaults.ini`. The first launch after updating
 from 0.2.0-beta or older trims your old `psobbvr.ini` down to the
 settings you changed (the old file is kept as `psobbvr.ini.bak`).
 
+## Playing without VR
+
+You don't have to remove the mod to play on the monitor. In the Options
+program (`psobbvr_options.exe`), untick **VR Enabled** at the top of the
+**VR settings** page and press **Save**. The game then starts as if the mod
+were not installed, with the graphics, sound and login settings of its own
+launcher. Tick it again to go back to VR. The two sets of settings are kept
+apart, so changing one never changes the other, and you save your login
+once for each.
+
+If your game came with its own `d3d8.dll` (PSOBB.io does), that file must
+be in the game folder under the name `d3d8-original.dll`. If you installed
+an earlier release of the mod, copy your backup of it there.
+
 ## Playing on PSOBB.io
 
 1. Install PSOBB.io and log in once without VR, to be sure the client
    works.
 2. In the PSOBB.io folder (by default `C:\Program Files (x86)\PSOBB.IO`),
-   **back up `d3d8.dll`**: it is PSOBB.io's widescreen and graphics patch,
-   and the mod's `d3d8.dll` replaces it. Then unzip the mod into that
-   folder. Windows will ask for administrator permission because the
-   folder is under Program Files.
-3. In the PSOBB.io launcher's settings, **turn Frame Generation off**.
-   With it on, the view flickers in VR.
-4. Start SteamVR, then press Play in the launcher as usual.
-5. You will need to enter your username and password once more, as the
+   **rename `d3d8.dll` to `d3d8-original.dll`**: it is PSOBB.io's
+   widescreen and graphics patch, and the mod's `d3d8.dll` takes its
+   place. Do this only the first time; when you update the mod, `d3d8.dll`
+   is the mod's own. Then unzip the mod into that folder. Windows will ask
+   for administrator permission because the folder is under Program Files.
+3. Start SteamVR, then press Play in the launcher as usual.
+4. You will need to enter your username and password once more, as the
    mod redirects registry reads and writes so its options don't interfere
    with other installed clients.
 
 Good to know:
 
-- The launcher's resolution, window mode and effect settings (MSAA, SSAO,
-  HDR and so on) belong to PSOBB.io's `d3d8.dll`, so they have no effect
-  while the mod is installed. The mod sets its own resolution.
-- Set **graphics detail and sound** in the PSOBB.io launcher. Each launch
-  through the launcher copies those over the Options program's **Game
-  options** page.
-- Set **Fog Emulation** to **Off** in the launcher; VR was tuned with
-  that setting.
+- In VR, the launcher's settings have no effect, and Frame Generation is
+  kept off. Set graphics detail, fog, sound and "save ID and password"
+  on the Options program's **Game options** page, and the resolution on its
+  **VR settings** page. The first launch with the mod copies the launcher's
+  graphics and sound settings there as a starting point.
+- Set **Fog effect** to **Vertex fog** on the Game options page; VR was
+  tuned with that setting.
+- To play on the monitor with the launcher's settings, untick **VR
+  Enabled** (see [Playing without VR](#playing-without-vr)).
 - HD HUD mods need an up-to-date PSOBB.io client. On older ones the
   game crashes while loading, with or without this mod.
 
@@ -140,9 +164,9 @@ already runs from Steam, and that your headset works in SteamVR.
    which can't run the mod in VR.
 2. Add `PROTON_USE_WOW64=1` to the front of the launch options for
    "PSOBB IO" and leave the rest as it is.
-3. Open "PSOBB Settings" and turn **Frame Generation** off.
-4. In `~/Games/PSOBBIO`, back up `d3d8.dll`, then unzip the mod there.
-5. Start SteamVR and set it as the OpenXR runtime (SteamVR Settings →
+3. In `~/Games/PSOBBIO`, rename `d3d8.dll` to `d3d8-original.dll` (the
+   first time only), then unzip the mod there.
+4. Start SteamVR and set it as the OpenXR runtime (SteamVR Settings →
    OpenXR). Wait for the headset, then start **"PSOBB IO"** from Steam.
    Don't launch the game from "PSOBB Settings": the mod won't load.
 
@@ -235,7 +259,8 @@ waits until you look well away, so you can read across the menu.
 **Typing.** Whenever the game opens a text field (chat, login, character
 name), a keyboard panel appears in front of you with a beam from each
 controller. Point at a key and pull the trigger. A trigger pull with the
-beam off the panel is Enter (right hand) or Backspace (left hand). A real
+beam off the panel is Enter (right hand) or Backspace (left hand). The login
+password shows as dots; the eye button beside it shows or hides it. A real
 keyboard works too.
 
 ### Physical buttons
@@ -262,24 +287,28 @@ other chords in the Options program, for example `menu = left_menu`,
 `psobbvr_options.exe` in the game folder is the Options program. It has
 four pages:
 
+- **Game options:** what the original game's `option.exe` set: graphics
+  detail, fog, music and sound effects, "save ID and password". The mod
+  keeps these in its own registry key (`HKEY_CURRENT_USER\Software\psobbvr\PSOBB`),
+  apart from the launcher's and other PSO installs': they are used in VR
+  only, and a launcher never changes them. Resolution and window
+  mode are not offered because the mod controls them. Advanced Effect is
+  always off: the mod forces it, because it displays incorrectly in VR.
+- **VR settings:** VR Enabled (untick it to
+  [play without VR](#playing-without-vr)), resolution per eye (lower it if the headset
+  stutters), Smooth camera with Smooth hands and arms and Smooth enemies and
+  NPCs (experimental, all off by default; see [Smooth motion](#smooth-motion)),
+  eye height, HUD position and height, HUD and menu distance and size,
+  terrain and box draw distance, smooth or snap turning, turn speed, stick deadzone, hand and weapon
+  size, IK arms (on by default; experimental: your character's whole arms reach for
+  the controllers, untick it to show the hands alone), weapon photon trail, the swing and casting options, vibration, and, under
+  Troubleshooting, Alternating eye order (on by default; untick it if VR feels
+  off or you get motion sickness). Click a setting to read what it does.
 - **Controller bindings:** one entry per action; type or pick a chord
   (`left_grip+x`, `menu`, `right_stick_click`, ...). **Check** explains
   anything it would reject; **Save** writes your changes to
   `psobbvr.ini`, and a running game picks them up within a second.
   **Export** / **Import** save and load your layout.
-- **Game options:** what the original game's `option.exe` set: graphics
-  detail, fog, music and sound effects, "save ID and password". The mod
-  keeps these in its own registry key (`HKEY_CURRENT_USER\Software\psobbvr\PSOBB`),
-  so other PSO installs on your PC are untouched. Resolution and window
-  mode are not offered because the mod controls them. Shadow detail is
-  always low and Advanced Effect always off: the mod forces both, because
-  they display incorrectly in VR.
-- **VR settings:** resolution per eye (lower it if the headset
-  stutters), eye height, HUD position and height, HUD and menu distance and size,
-  terrain and box draw distance, smooth or snap turning, turn speed, stick deadzone, hand and weapon
-  size, IK arms (on by default; experimental: your character's whole arms reach for
-  the controllers, untick it to show the hands alone), weapon photon trail, the swing and casting options, vibration. Click a
-  setting to read what it does.
 - **Spell wheel:** one wheel per character, up to eight pages of eight
   segments. The page is greyed out until the game has listed your
   characters: enter the world with one once. Pick a character, set each
@@ -298,6 +327,28 @@ Which physical button counts as "A" or "grip" is decided by SteamVR's
 own binding page: SteamVR → Settings → Controllers → Manage controller
 bindings → this game.
 
+### Smooth motion
+
+The game runs at 30 frames per second, and the mod does not change
+that. Three experimental options on the **VR settings** page, all off by
+default, add frames in between:
+
+- **Smooth camera** creates extra frames with the camera moved part of
+  the way, so you move through the environment at your headset's refresh
+  rate. It should fix hitching on headsets whose refresh rate is not a
+  multiple of 30. It needs much more of the graphics card.
+- **Smooth hands and arms** does the same for your hands, arms and
+  weapon. It adds a small delay to hand movement.
+- **Smooth enemies and NPCs** does the same for enemies, bosses and NPCs,
+  with their animation. Episode 1 only for now: effects, scenery, other
+  players and enemies found only in Episodes 2 and 4 still move 30 times a
+  second.
+
+The last two need Smooth camera and are greyed out until it is ticked.
+All three adjust to the load: in heavy areas the mod creates fewer extra
+frames, so that the game itself does not drop below 30 frames per
+second, which would slow it down.
+
 ## Troubleshooting
 
 1. **A message box says VR did not start, and the game closes.** Read
@@ -313,7 +364,9 @@ bindings → this game.
    and press right grip + left stick click to recenter.
 4. **The view judders.** Check the OpenXR runtime (item 1); over Steam
    Link, try a lower streaming resolution, or lower the resolution per
-   eye in the VR settings.
+   eye in the VR settings. If your headset's refresh rate is not a
+   multiple of 30 (72 or 80 Hz, for example), try
+   [Smooth camera](#smooth-motion).
 5. **Headset black, sound playing, and the monitor shows a small plain
    window.** On a laptop with two graphics chips the game is running on
    the integrated one; see [Requirements](#requirements).
@@ -323,6 +376,9 @@ bindings → this game.
    in-game menus. Use the Game options page of the Options program. The
    original `option.exe` writes to a registry key the mod does not read,
    and it usually cannot save on modern PCs anyway.
+8. **VR feels off, or you get motion sickness that you did not have
+   before 0.8.0.** Untick **Alternating eye order** under Troubleshooting
+   on the VR settings page, and tell us if it helped.
 
 ## Reporting a bug
 
@@ -341,7 +397,7 @@ Delete the mod's files from the game folder (`d3d8.dll`, `dinput8.dll`,
 `openvr_api.dll`, `openxr_loader.dll`, `psobbvr-defaults.ini`,
 `psobbvr.ini`, `psobbvr.ini.bak`, `psobbvr_options.exe`, and the
 `psobbvr-*.log` files) and put back any `d3d8.dll` / `dinput8.dll` you
-backed up (on PSOBB.io: its own
+backed up (on PSOBB.io: rename `d3d8-original.dll` back to
 `d3d8.dll`). To remove the mod's settings too, delete the registry key
 `HKEY_CURRENT_USER\Software\psobbvr`.
 
@@ -349,7 +405,10 @@ backed up (on PSOBB.io: its own
 
 The game is a 32-bit Direct3D 8 program that runs its logic at 30 frames
 per second. The mod never speeds that up; SteamVR's reprojection keeps
-head movement smooth between game frames.
+head movement smooth between game frames. With
+[Smooth motion](#smooth-motion) on, the mod also draws extra frames of
+its own between the game's, with the camera, your hands and the enemies
+part of the way from where they were to where they are.
 
 - **`dinput8.dll`** loads first. It gives the mod its own copy of the
   game's registry settings, so other PSO installs are untouched, and

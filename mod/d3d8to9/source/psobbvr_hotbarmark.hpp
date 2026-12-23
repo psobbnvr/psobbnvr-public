@@ -141,7 +141,8 @@ inline bool EnsureAssets(IDirect3DDevice9* dev) {
     return true;
 }
 
-// Once per frame after controller::OnFrame: which slot to light, how.
+// From Present before Draw, after controller::AfterUpdate: which slot to
+// light, how.
 inline void Update(bool gameplay_drives) {
     view = View{};
     if (!vrmod::config.hotkey_highlight || !gameplay_drives) {

@@ -7,11 +7,11 @@
 // (per class, KNOWN_BANDS) are copied and moved into hand-local space:
 //   hand_local = root_local x bodyRoot x RigidInverse(handBoneWorld)
 // handBoneWorld = the weapon bracket root (weapongrip) or, unarmed, the
-// entity's bone array. The bone must hold still a few passes. The body
-// draws twice per pass; only the first run is taken. Stage-0 textures are
+// entity's bone array. The bone must hold still a few ticks. The body
+// draws twice per scene; only the first run is taken. Stage-0 textures are
 // AddRef'd to keep them alive across area changes.
 //
-// Replay ([vr] hand_presence): once per pass, per eye, z-tested, device
+// Replay ([vr] hand_presence): once per scene, per eye, z-tested, device
 // state restored.
 //   world = Scale(hand_scale) x GripOffset(active weapon tuple) x
 //           hand trim x WorldFromTracking(GetHandPose(hand))
@@ -41,10 +41,10 @@ namespace hands {
 constexpr int MAX_DRAWS = 24;    // biggest band seen: RAcast 15
 constexpr int MAX_VERTS = 200;   // biggest band draw seen: 39 verts
 constexpr int MAX_STRIDE = 48;   // body fvf 0x152 = 36 bytes/vert
-// The bone must hold still (within EPS units) this many passes first.
+// The bone must hold still (within EPS units) this many game ticks first.
 constexpr float CAP_SETTLE_EPS = 0.05f;
-constexpr int CAP_SETTLE_PASSES = 4;
-constexpr int CAP_TIMEOUT_PASSES = 900;   // ~30 s of drawing, then give up
+constexpr int CAP_SETTLE_TICKS = 2;
+constexpr int CAP_TIMEOUT_TICKS = 450;    // 15 s, then give up
 constexpr DWORD INTERIOR_COLOR = 0xFF262020;  // the glove's dark inside
 
 struct CapturedDraw {
@@ -91,16 +91,16 @@ inline bool cap_auto = false;           // armed by the auto machinery (no timeo
 inline bool band_known = false;
 inline int band_first = 0, band_last = 0;
 inline bool band_running = false;       // classifier window in flight
-inline int auto_backoff = 0;            // passes to wait after a failure
+inline int auto_backoff = 0;            // ticks to wait after a failure
 inline int auto_tries = 0;              // failed auto captures this session
 constexpr int AUTO_MAX_TRIES = 3;
-constexpr int AUTO_BACKOFF_PASSES = 150;   // ~5 s
-constexpr int AUTO_BAND_PASSES = 40;       // classifier window (~1.5 s idle)
-// Leaving gameplay this long (character select, relog) marks the capture
+constexpr int AUTO_BACKOFF_TICKS = 75;     // 2.5 s
+constexpr int AUTO_BAND_TICKS = 40;        // classifier window, in ticks that draw the body
+// Leaving gameplay this many ticks (character select, relog) marks the capture
 // stale: it stays drawn until a re-learned band's capture replaces it.
-inline int gap_passes = 0;
+inline int gap_ticks = 0;
 inline bool cache_stale = false;
-constexpr int STALE_GAP_PASSES = 150;
+constexpr int STALE_GAP_TICKS = 75;
 inline int auto_log_budget = 40;
 
 // Unarmed hand frame: the entity's bone array (entity+0xE0, 64 bytes per
@@ -117,11 +117,11 @@ inline bool have_array_bone = false;
 inline bool array_bone_published = false;   // the right-hand stash currently holds the array bone
 inline D3DMATRIX array_bone_prev = {};     // last published, for OnFrame's settle test
 inline bool have_array_bone_prev = false;
-// The world draws on alternating passes, so the published bone stays
-// valid for a short gap (as the bracket stash does); otherwise the settle
-// count would reset every other pass.
+// The published bone stays valid through this many ticks that do not draw
+// the body (as the bracket stash does), so one of them does not reset the
+// settle count.
 inline int array_bone_age = 0;
-constexpr int ARRAY_BONE_KEEPALIVE = 3;
+constexpr int ARRAY_BONE_KEEPALIVE = 1;
 inline bool bone_from_array_logged = false;
 
 // Verified right-hand bands for all 12 classes, keyed on the class byte
@@ -337,7 +337,7 @@ inline void Finalize() {
         if (was_auto) {
             auto_tries++;
             band_known = false;      // re-learn the band before the next try
-            auto_backoff = AUTO_BACKOFF_PASSES;
+            auto_backoff = AUTO_BACKOFF_TICKS;
         }
         return;
     }
@@ -496,13 +496,12 @@ struct IkHand {
     float rot[9];              // to_root's rotation, row-vector order
     // The shape change the substitution applies (SetReshape).
     const float (*moves)[3];
-    const float (*normals)[3];
-    const float (*turns)[9];   // set: SubstituteTurned, the normals unused
+    const float (*turns)[9];
     uint32_t moves_generation;
 };
 inline IkHand ik_hand[2];
 inline int ik_run = 0;                  // body runs begun (any pass)
-inline int ik_gap_passes = 0;           // passes out of gameplay
+inline int ik_gap_ticks = 0;            // game ticks out of gameplay
 inline bool ik_recapture_request = false;   // capture both hands again
 constexpr int IK_LOG_BUDGET = 40;       // capture lines per character
 inline int ik_log_budget = IK_LOG_BUDGET;
@@ -813,7 +812,7 @@ inline void IkObserve(const void* data, UINT stride, UINT verts, D3DPRIMITIVETYP
     }
 }
 
-// Once per pass: the staleness rules and a pending recapture request.
+// Once per tick: the staleness rules and a pending recapture request.
 inline void IkOnFrame() {
     if (ik_recapture_request) {
         ik_recapture_request = false;
@@ -827,12 +826,12 @@ inline void IkOnFrame() {
         diag::Log("ikhand: recapture requested - both meshes to be replaced");
     }
     if (ikarms::Active()) {
-        ik_gap_passes = 0;
+        ik_gap_ticks = 0;
         return;
     }
-    if (ik_gap_passes < 100000)
-        ik_gap_passes++;
-    if (ik_gap_passes == STALE_GAP_PASSES) {
+    if (ik_gap_ticks < 100000)
+        ik_gap_ticks++;
+    if (ik_gap_ticks == STALE_GAP_TICKS) {
         for (IkHand& h : ik_hand) {
             if (h.have)
                 h.stale = true;
@@ -854,15 +853,6 @@ inline IkWelded Welded(int side) {
     const IkHand& h = ik_hand[side & 1];
     return {h.have && !h.stale, h.generation, h.class_id, h.first, h.last, &h.mesh};
 }
-// This body run's transform from the hand's grip frame to root-local space
-// (valid once the run's first draw has been seen, until the next run).
-inline bool IkGripToRoot(int side, D3DMATRIX& out) {
-    const IkHand& h = ik_hand[side & 1];
-    if (!h.pass_valid)
-        return false;
-    out = h.to_root;
-    return true;
-}
 // Which draw of the hand's band this run's draw number is (0-based), or -1:
 // not in the band, or no mesh to map it with.
 inline int IkBandDraw(int side, int draw_number) {
@@ -873,20 +863,15 @@ inline int IkBandDraw(int side, int draw_number) {
     return draw_number - h.first;
 }
 
-// The shape change to write into the hand's band draws: one move per welded
-// vertex in the grip frame (and optionally a normal per welded vertex in the
-// same frame), valid for the mesh generation given. The arrays are the
+// The shape change to write into the hand's band draws, valid for the mesh
+// generation given: per welded vertex in the grip frame its whole
+// displacement, and a 3x3 rotation for its normal (row-vector order, identity
+// or zeros for none; see handweld::SubstituteTurned). The arrays are the
 // caller's and must stay put until replaced; null moves clears it.
-// With turns (one 3x3 rotation per welded vertex in the grip frame, row-vector
-// order, identity or zeros for none) the draws go through
-// handweld::SubstituteTurned: the moves are the whole displacement, the
-// game's own normals are turned, and normals is not used. Without turns, the
-// moved vertices take the given welded normals (handweld::Substitute).
-inline void IkSetReshape(int side, const float (*moves)[3], const float (*normals)[3],
-                         uint32_t generation, const float (*turns)[9] = nullptr) {
+inline void IkSetReshape(int side, const float (*moves)[3], uint32_t generation,
+                         const float (*turns)[9] = nullptr) {
     IkHand& h = ik_hand[side & 1];
     h.moves = moves;
-    h.normals = normals;
     h.turns = turns;
     h.moves_generation = generation;
 }
@@ -916,15 +901,17 @@ inline const void* SubstituteBandDraw(const void* data, UINT stride, UINT verts,
             h.fvf[ord] != fvf)
             continue;
         const bool has_normal = (fvf & D3DFVF_NORMAL) != 0;
-        if (h.turns != nullptr)
-            handweld::SubstituteTurned(d, static_cast<const uint8_t*>(data), stride, has_normal,
-                                       h.moves, h.turns, h.rot, ik_subst_buffer[side]);
-        else
-            handweld::Substitute(d, static_cast<const uint8_t*>(data), stride, has_normal,
-                                 h.moves, h.normals, h.rot, ik_subst_buffer[side]);
+        handweld::SubstituteTurned(d, static_cast<const uint8_t*>(data), stride, has_normal,
+                                   h.moves, h.turns, h.rot, ik_subst_buffer[side]);
         return ik_subst_buffer[side];
     }
     return data;
+}
+
+// Which hand's piece SubstituteBandDraw's result is: 0 left, 1 right, -1 the
+// game's own data.
+inline int SubstitutedHand(const void* data) {
+    return data == ik_subst_buffer[0] ? 0 : data == ik_subst_buffer[1] ? 1 : -1;
 }
 
 // One body-run user-pointer draw (device UP path, just before
@@ -981,7 +968,7 @@ inline bool ArmCapture(int first, int last, bool is_auto) {
     cap_auto = is_auto;
     cap_armed = true;
     cap_settle = 0;
-    cap_timeout = CAP_TIMEOUT_PASSES;
+    cap_timeout = CAP_TIMEOUT_TICKS;
     cap_have_last_bone = false;
     cap_this_pass = false;
     cap_done_pending = false;
@@ -995,15 +982,15 @@ inline bool ArmCapture(int first, int last, bool is_auto) {
     return true;
 }
 
-// Auto capture, once per pass: learns the band with a silent classifier
+// Auto capture, once per tick: learns the band with a silent classifier
 // run once the body draws in gameplay, then captures the hand once.
 // Bounded retries with a backoff; re-learned after a relog.
 inline void AutoStep() {
     const bool playing = gamecam::DrivesView();
     if (!playing) {
-        if (gap_passes < 100000)
-            gap_passes++;
-        if (gap_passes == STALE_GAP_PASSES && (HaveHand() || band_known)) {
+        if (gap_ticks < 100000)
+            gap_ticks++;
+        if (gap_ticks == STALE_GAP_TICKS && (HaveHand() || band_known)) {
             cache_stale = true;
             band_known = false;
             if (auto_log_budget > 0) {
@@ -1013,7 +1000,7 @@ inline void AutoStep() {
         }
         return;
     }
-    gap_passes = 0;
+    gap_ticks = 0;
     if (!vrmod::config.hand_presence)
         return;
     if (auto_backoff > 0) {
@@ -1081,10 +1068,10 @@ inline void AutoStep() {
         } else {
             if (auto_log_budget > 0) {
                 auto_log_budget--;
-                diag::Log("handcap: auto band not found (best run %d draws) - retry in %d passes",
-                          partmap::handband_best_n, AUTO_BACKOFF_PASSES);
+                diag::Log("handcap: auto band not found (best run %d draws) - retry in %d ticks",
+                          partmap::handband_best_n, AUTO_BACKOFF_TICKS);
             }
-            auto_backoff = AUTO_BACKOFF_PASSES;
+            auto_backoff = AUTO_BACKOFF_TICKS;
         }
         return;
     }
@@ -1096,7 +1083,7 @@ inline void AutoStep() {
         if (vrmod::config.handband_request == 0 && partmap::handband_passes == 0) {
             partmap::handband_quiet = true;
             partmap::handband_done = false;
-            vrmod::config.handband_request = AUTO_BAND_PASSES;
+            vrmod::config.handband_request = AUTO_BAND_TICKS;
             band_running = true;
         }
         return;
@@ -1105,11 +1092,11 @@ inline void AutoStep() {
 }
 
 
-// Once per BeginScene pass, after weapongrip::OnFrame.
+// Once per game tick, after weapongrip::OnFrame.
 inline void OnFrame() {
     drawn_this_pass = false;
     world_seen_this_pass = false;
-    // The previous pass's array bone serves the settle test below.
+    // The previous tick's array bone serves the settle test below.
     if (have_array_bone) {
         have_array_bone_prev = true;
         array_bone_prev = array_bone;
@@ -1147,8 +1134,8 @@ inline void OnFrame() {
     if (!cap_armed)
         return;
 
-    // Wait for the hand bone (bracket stash, else the previous pass's
-    // array bone) to settle, then capture one pass.
+    // Wait for the hand bone (bracket stash, else the previous tick's
+    // array bone) to settle, then capture one tick's draws.
     cap_this_pass = false;
     const bool bracket = vrmod::have_hand_bone_right;
     const D3DMATRIX* bone = bracket ? &vrmod::hand_bone_world_right
@@ -1167,7 +1154,7 @@ inline void OnFrame() {
         cap_last_bone[1] = bone->_42;
         cap_last_bone[2] = bone->_43;
         cap_have_last_bone = true;
-        if (cap_settle >= CAP_SETTLE_PASSES) {
+        if (cap_settle >= CAP_SETTLE_TICKS) {
             cap_bone = *bone;   // unarmed: replaced in-pass by CaptureObserve
             cap_this_pass = true;
         }
@@ -1294,6 +1281,7 @@ inline void OnPassEnd(IDirect3DDevice9* dev) {
 }
 
 inline void DrawNow(IDirect3DDevice9* dev, const char* trigger) {
+    const smoothcam::OwnScope own(true);
     drawn_this_pass = true;
 
     D3DMATRIX hand_world[2];
@@ -1372,6 +1360,7 @@ inline void DrawNow(IDirect3DDevice9* dev, const char* trigger) {
     for (int h = 0; h < 2; h++) {
         if (!have[h])
             continue;
+        const smoothcam::HandScope stiff(h);
         const D3DMATRIX world = vrmod::Multiply(local, hand_world[h]);
         dev->SetTransform(D3DTS_WORLD, &world);
         // Body front faces wind CCW (body_cull=1 culls CW to hide the

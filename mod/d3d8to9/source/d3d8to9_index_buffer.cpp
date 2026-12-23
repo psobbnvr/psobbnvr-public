@@ -85,6 +85,11 @@ D3DRESOURCETYPE STDMETHODCALLTYPE Direct3DIndexBuffer8::GetType()
 
 HRESULT STDMETHODCALLTYPE Direct3DIndexBuffer8::Lock(UINT OffsetToLock, UINT SizeToLock, BYTE **ppbData, DWORD Flags)
 {
+	PERF_CALL(CallLock);
+	PERF_NOTE(D3DINDEXBUFFER_DESC PerfDesc = {};
+		ProxyInterface->GetDesc(&PerfDesc);
+		perf::NoteWrite(perf::WriteIndexBuffer, &PerfMark, SizeToLock != 0 ? SizeToLock : PerfDesc.Size, Flags, _AddressOfReturnAddress(),
+			[&] { return perf::WriteInfo{ PerfDesc.Size, 1, (DWORD)PerfDesc.Format, (DWORD)PerfDesc.Pool, PerfDesc.Usage }; }));
 	if ((Flags & D3DLOCK_DISCARD) != 0)
 	{
 		D3DINDEXBUFFER_DESC desc;
@@ -101,6 +106,7 @@ HRESULT STDMETHODCALLTYPE Direct3DIndexBuffer8::Lock(UINT OffsetToLock, UINT Siz
 }
 HRESULT STDMETHODCALLTYPE Direct3DIndexBuffer8::Unlock()
 {
+	PERF_CALL(CallLock);
 	return ProxyInterface->Unlock();
 }
 HRESULT STDMETHODCALLTYPE Direct3DIndexBuffer8::GetDesc(D3DINDEXBUFFER_DESC *pDesc)

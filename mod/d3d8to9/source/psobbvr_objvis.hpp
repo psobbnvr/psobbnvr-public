@@ -37,10 +37,21 @@
 #include "psobbvr_gamecam.hpp"
 #include "psobbvr_log.hpp"
 #include "psobbvr_probe.hpp"
+#include "psobbvr_shadowmap.hpp"
+#include "psobbvr_smoothcam.hpp"
 #include "psobbvr_vr.hpp"
 
 namespace objvis {
 
+// The gate itself (the mag's render virtual, thiscall), hooked to mark the
+// player's own mag for the smooth camera. The mag object: render translation =
+// [this+0x30]->(+0x1C,+0x20,+0x24) + this->(+0x34,+0x38,+0x3C) (0x5DD0D8),
+// the tested anchor is [this+0x20]+0x300, and [this+0x20]+0x32C is a
+// state word (7 = the special-draw branch).
+constexpr uintptr_t MAG_DRAW_GATE = 0x005DCFA4;
+using MagGateFn = void(__fastcall*)(void* self, void* edx);
+inline MagGateFn original_mag_gate = nullptr;
+constexpr uintptr_t MAG_OWNER_OFFSET = 0x20;  // the player entity it follows
 // The mag's update virtual (vtbl slot 1 = 0x5DC7C0): early-outs when
 // [[this+0x1C]+0xF8]+0x33C has bit 0x200 (0x5DB444) or [[this+0x1C]+0x1B0]
 // has bit 0x20. Otherwise the hover target is a bone position - profile
@@ -167,10 +178,15 @@ inline int __fastcall HookB(void* self, void* edx, float far_limit, float radius
 // The base-class virtual: no cached-flag write (this+0x1E means something
 // else in the inheriting classes) and no special paths.
 inline int __fastcall HookC(void* self, void* edx, float far_limit, float radius) {
-    if (!vrmod::config.object_vis_fix || !gamecam::DrivesView())
-        return original_c(self, edx, far_limit, radius);
     const auto* pos =
         reinterpret_cast<const float*>(reinterpret_cast<uintptr_t>(self) + OBJ_POS_OFFSET);
+    // While the shadow map is drawn the screen's edges are the game's own
+    // light's; the characters have the pass's range test instead, by their
+    // 0x400 flag, and with our light so does what they hold.
+    if (shadowmap::PassOpen() && shadowmap::own_light)
+        return shadowmap::InCasterRange(pos, radius) ? 1 : 0;
+    if (!vrmod::config.object_vis_fix || !gamecam::DrivesView())
+        return original_c(self, edx, far_limit, radius);
     if (InRange(pos, far_limit, radius))
         return 1;
     return original_c(self, edx, far_limit, radius) ? 1 : 0;
@@ -234,6 +250,11 @@ inline uintptr_t P(const void* base, uintptr_t off) {
     return *reinterpret_cast<const uintptr_t*>(reinterpret_cast<uintptr_t>(base) + off);
 }
 
+inline void __fastcall HookMagGate(void* self, void* edx) {
+    const uintptr_t owner = P(self, MAG_OWNER_OFFSET);
+    const smoothcam::OwnScope own(owner != 0 && owner == gamecam::ResolveEntity());
+    original_mag_gate(self, edx);
+}
 
 // Mag one-tick pop fix ([vr] mag_glitch_fix): for
 // one tick the bone matrices and the global root matrix (0x4D455C ->
@@ -377,6 +398,9 @@ inline void Install() {
         MH_CreateHook(reinterpret_cast<void*>(FADE_TEST),
                       reinterpret_cast<void*>(&HookBoxFade),
                       reinterpret_cast<void**>(&original_fade)) != MH_OK ||
+        MH_CreateHook(reinterpret_cast<void*>(MAG_DRAW_GATE),
+                      reinterpret_cast<void*>(&HookMagGate),
+                      reinterpret_cast<void**>(&original_mag_gate)) != MH_OK ||
         MH_CreateHook(reinterpret_cast<void*>(MAG_UPDATE),
                       reinterpret_cast<void*>(&HookMagUpdate),
                       reinterpret_cast<void**>(&original_mag_update)) != MH_OK) {
@@ -387,6 +411,7 @@ inline void Install() {
         MH_EnableHook(reinterpret_cast<void*>(ONSCREEN_TEST_B)) != MH_OK ||
         MH_EnableHook(reinterpret_cast<void*>(ONSCREEN_TEST_D)) != MH_OK ||
         MH_EnableHook(reinterpret_cast<void*>(FADE_TEST)) != MH_OK ||
+        MH_EnableHook(reinterpret_cast<void*>(MAG_DRAW_GATE)) != MH_OK ||
         MH_EnableHook(reinterpret_cast<void*>(MAG_UPDATE)) != MH_OK) {
         diag::Log("objvis: MH_EnableHook failed");
         return;

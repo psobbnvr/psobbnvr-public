@@ -20,8 +20,8 @@
 //
 // The recorder costs one flag test per draw while nothing is being taken.
 // It is armed by a weapon change (or the twin split latching, or
-// RequestRetake), collects every pass's draws, and publishes once
-// the draw list has repeated unchanged for a few passes while the owner
+// RequestRetake), collects every tick's draws, and publishes once
+// the draw list has repeated unchanged for a few ticks while the owner
 // stands idle. The published geometry is immutable; a later snapshot
 // replaces it with a new object and a higher generation.
 #pragma once
@@ -42,6 +42,7 @@ namespace weaponsnap {
 // The player entity's action mode word: 1 = idle, 5..7 = melee attack modes.
 constexpr uintptr_t ENTITY_ACTION_MODE_OFFSET = 0x32E;
 constexpr int16_t ACTION_MODE_IDLE = 1;
+// A pass here is a game tick whose scene drew the weapon.
 // Passes with an unchanged draw list before a snapshot is taken.
 constexpr int STABLE_PASSES = 4;
 // A weapon that should split into two hands waits this many stable passes for
@@ -61,7 +62,7 @@ constexpr unsigned PRIM_TRIANGLE_LIST = 4;
 constexpr unsigned PRIM_TRIANGLE_STRIP = 5;
 constexpr unsigned INDEX_FORMAT_16 = 101;
 
-// What the weapon module knows each pass.
+// What the weapon module knows each game tick.
 struct FrameInfo {
     void* weapon = nullptr;     // the equipped weapon object, null when bare-handed
     uintptr_t owner = 0;        // the player entity
@@ -468,7 +469,7 @@ inline void Unpublish(const char* why) {
     diag::Log("weaponsnap: snapshot cleared (%s), generation %u", why, gen);
 }
 
-// Once per scene pass, after the weapon module has classified the weapon.
+// Once per game tick, after the weapon module has classified the weapon.
 inline void OnFrame(const FrameInfo& f) {
     using namespace state;
     owner = f.owner;
@@ -519,7 +520,7 @@ inline void OnFrame(const FrameInfo& f) {
     if (!armed)
         return;
     if (wdraws.empty() && !overflow && bad_draws == 0) {
-        ClearWork();  // a pass that drew no weapon
+        ClearWork();  // a tick that drew no weapon
         return;
     }
     armed_passes++;

@@ -268,10 +268,10 @@ inline VelBuildFn original_walk_vel = nullptr;
 inline VelBuildFn original_run_facing_tick = nullptr;
 inline VelBuildFn original_walk_facing_tick = nullptr;
 
-// The walk-speed float the walk builder multiplies, and the walk-to dest
-// plant speed. Scaling the plant speed too keeps destinations
-// proportionally close, so a released walk ends in one short scaled
-// segment.
+// The walk-speed float the walk builder multiplies, and the distance (8.0)
+// at which the game plants a walk's destination. Scaling the distance has
+// no effect: the plant 0x69BB6C reads it after the builders have returned
+// (0x69BA44, 0x6A1490), so destinations are 8 units ahead at every speed.
 constexpr uintptr_t WALK_SPEED_GLOBAL_ADDR = 0x00A94324;
 constexpr uintptr_t DEST_PLANT_SPEED_GLOBAL_ADDR = 0x00A94320;
 

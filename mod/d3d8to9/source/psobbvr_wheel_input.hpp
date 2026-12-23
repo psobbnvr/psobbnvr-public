@@ -30,8 +30,9 @@
 // character close the ring without choosing; the button must then be let
 // go before the ring can open again.
 //
-// controller::OnFrame runs twice per presented frame on the same
-// controller state, so everything here acts on changes, never per call.
+// Tick runs twice per game tick on the same controller state, from
+// controller::OnFrame and, for the hold running out, AfterUpdate, so
+// everything here acts on changes, never per call.
 
 #include <windows.h>
 
@@ -291,7 +292,8 @@ inline const char* Blocked(bool menu_mode, bool gameplay_drives) {
 }
 
 // From controller::OnFrame, right after bindings::Evaluate (ActionHeld is
-// this frame's) and before the triggers and sticks read the frame.
+// this frame's) and before the triggers and sticks read the frame, and from
+// controller::AfterUpdate.
 inline void Tick(const vrmod::ControllerState& cs, bool menu_mode, bool gameplay_drives) {
     wheelui::State& s = wheelui::state;
     const int act = WheelAction();

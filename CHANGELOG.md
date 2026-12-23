@@ -2,6 +2,24 @@
 
 Tester-facing notes per release. Newest first.
 
+## 0.8.0-beta (2026-12-27)
+
+- Added *VR Enabled* to the Options program's *VR Settings*. Untick it to play on the monitor with the launcher's settings, without removing the mod.
+  - **On PSOBB.io**, rename the backup you took of the original `d3d8.dll` in the game folder to `d3d8-original.dll`. So in your PSOBB.io install folder, you'll have `d3d8.dll` (psobbnvr's) and `d3d8-original.dll` (PSOBB.io's).
+- The launcher's settings no longer interfere with psobbvr_options.exe's *Game options* page. The *Game options* page in psobbvr_options.exe is for VR; the PSOBB client launcher's settings are for flat screen.
+- VR no longer flickers when Frame Generation is on in the PSOBB.io launcher.
+- *Shadow detail* on the *Game options* page now works in VR: Medium and High give characters detailed shadows.
+- Improved weapon photon trail behavior.
+- Added account password obfuscation to the on-screen keyboard.
+- Added alternating eye order rendering - went from LRLR to LRRL. Resulted in ~30% less GPU load (RTX 3070). **If VR feels off or you experience motion sickness, try unchecking this in psobbvr_options.exe > VR Settings > Troubleshooting.**
+- Added support for Virtual Desktop (VDXR) as an alternative to SteamVR.
+- Added to the Options program's *VR Settings* page (all *OFF* by default):
+  - *Smooth camera* - This uses camera interpolation to create extra frames. Allows you to move through the environment at a higher FPS. *Should fix hitching for headsets with refresh rates that aren't multiples of 30.*
+  - *Smooth hands and arms* - Used in conjunction with *Smooth camera* to create additional arm and weapon movement frames. Adds a small delay to hand movement.
+  - *Smooth enemies and NPCs* - Also used in conjunction with *Smooth camera* to create additional enemy, boss, and NPC movement and animation frames. *Ep. 1 only at this time.*
+- All smoothing options are dynamic and will adjust to the performance of the game (heavier areas will be less smooth to prevent the game from dropping below 30 FPS as that causes slowdowns).
+- Rearranged psobbvr_options.exe tabs.
+
 ## 0.7.0-beta (2026-12-22)
 
 - Linux: the mod now runs under Proton with SteamVR (Proton 11.0-3 or later, `PROTON_USE_WOW64=1` in the launch options; the full setup is in the README). Not officially supported; tested on one system.

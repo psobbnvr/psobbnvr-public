@@ -5,12 +5,10 @@
 // amount, that leave the hand clear of the weapon (psobbvr_handfit_core.hpp);
 // every other point keeps the game's shape.
 //
-// With [vr] hand_fit = 1 this module owns the hands' reshape and the fist
-// closing (psobbvr_handclose.hpp) stands down; with 0 it holds nothing and
-// Step only runs closefist::Step.
+// With [vr] hand_fit = 0, or IK arms off, the hands keep the game's shape.
 //
 // A fit takes tens of milliseconds, a few hundred at worst, against a 33 ms
-// pass, so it runs on a worker thread. The render thread copies everything the
+// tick, so it runs on a worker thread. The render thread copies everything the
 // fit reads into a job (the worker never touches game, capture or config
 // state, and never writes the log), hands it over and later picks up the
 // result: the two numbers (the fingers' angle, the thumb's slide) and the pose
@@ -20,7 +18,7 @@
 // request runs next. The render thread logs what the worker hands back.
 //
 // The hand shown eases its two numbers toward the fit's and rebuilds the
-// points from them each pass (Pose), moves and turns per welded point, into
+// points from them each tick (Pose), moves and turns per welded point, into
 // the hand-draw substitution. Until a first fit lands the hand is the game's
 // plain hand; after a tuning change or a change of weapon the fit shown stays
 // until the new one lands, and the numbers ease from the one to the other
@@ -51,7 +49,6 @@
 #include <vector>
 
 #include "psobbvr_eyeheight.hpp"
-#include "psobbvr_handclose.hpp"
 #include "psobbvr_handfit_adapt.hpp"
 #include "psobbvr_hands.hpp"
 #include "psobbvr_ikarms.hpp"
@@ -63,11 +60,13 @@
 namespace fithand {
 
 constexpr int MAX_W = handweld::MAX_WELDED;
-// The full range of each number eases in over this many passes, the time the
-// fist closing takes to ease in; a smaller change takes less.
-constexpr int EASE_PASSES = closefist::EASE_PASSES;
-constexpr double EASE_DEG_PER_PASS = handfit::Options{}.block_max_deg / EASE_PASSES;  // the finger limit
-constexpr double EASE_CM_PER_PASS = handfit::Options{}.thumb_max_cm / EASE_PASSES;    // the thumb limit
+// The full range of each number eases in over this many game ticks; a smaller
+// change takes less. A tick is taken in EASE_STEPS steps, so a hand that
+// reaches plain on its way to another fit starts toward it in the same tick.
+constexpr int EASE_TICKS = 4;
+constexpr int EASE_STEPS = 2;
+constexpr double EASE_DEG_PER_STEP = handfit::Options{}.block_max_deg / (EASE_TICKS * EASE_STEPS);  // the finger limit
+constexpr double EASE_CM_PER_STEP = handfit::Options{}.thumb_max_cm / (EASE_TICKS * EASE_STEPS);    // the thumb limit
 constexpr int CACHE_SIZE = 16;
 // How long the device's teardown waits for a running fit to stop (it stops at
 // its next search step, normally within a few milliseconds).
@@ -435,7 +434,7 @@ struct HandState {
     // Counts since hand_fit last took over.
     uint32_t requests = 0, fits = 0, cache_hits = 0, failures = 0;
     uint32_t hold_hits = 0;   // a kept fit shown before the weapon's snapshot came
-    int pending_passes = 0;   // passes a held weapon has been without a snapshot
+    int pending_ticks = 0;    // game ticks a held weapon has been without a snapshot
     double last_ms = 0;
     bool last_from_cache = false;
 };
@@ -476,7 +475,7 @@ inline void Approach(double& x, double to, double rate) {
 inline void DropShown(int side) {
     HandState& h = hs[side];
     if (h.active)
-        hands::IkSetReshape(side, nullptr, nullptr, 0);
+        hands::IkSetReshape(side, nullptr, 0);
     h.active = false;
     h.shown.reset();
     h.deg[0] = h.deg[1] = h.slide = 0;
@@ -650,12 +649,12 @@ inline const char* GunPlainWhy(const weapongrip::HeldSeat& s) {
     }
 }
 
-// Passes a held weapon may be without a snapshot before the hand eases back
-// to plain (a snapshot normally comes within a few passes of the weapon being
-// drawn with its owner idle).
-constexpr int PENDING_HOLD_PASSES = 240;
+// Game ticks a held weapon may be without a snapshot before the hand eases
+// back to plain (a snapshot normally comes within a few ticks of the weapon
+// being drawn with its owner idle).
+constexpr int PENDING_HOLD_TICKS = 120;
 
-// A weapon is held but its shape is not captured yet (the passes after a
+// A weapon is held but its shape is not captured yet (the ticks after a
 // change of weapon). The fit this item had the last time it was held this way
 // is shown at once; with none kept, the fit shown now stays until the new one
 // lands. Either way the fingers do not close to the plain fist in between.
@@ -677,14 +676,38 @@ inline void Pending(int side, const Key& hold) {
         h.plain_why = nullptr;
         return;
     }
-    if (h.pending_passes < PENDING_HOLD_PASSES)
-        h.pending_passes++;
+    if (h.pending_ticks < PENDING_HOLD_TICKS)
+        h.pending_ticks++;
     else
         h.target.reset();
     h.plain_why = h.target != nullptr ? nullptr : "the weapon's shape is not captured yet";
 }
 
-// One hand's pass: what to fit, what landed, the easing and the reshape.
+// One step of the easing: toward the target's numbers when the two fits pose
+// alike, else back to plain first and then over to the target.
+inline void EaseStep(HandState& h) {
+    if (h.shown != nullptr && h.target != nullptr &&
+        (h.shown == h.target || SamePose(h.shown->fit.pose, h.target->fit.pose))) {
+        h.shown = h.target;
+        for (int b = 0; b < 2; b++)
+            Approach(h.deg[b], TargetDeg(h.target, b), EASE_DEG_PER_STEP);
+        Approach(h.slide, TargetSlide(h.target), EASE_CM_PER_STEP);
+    } else if (h.shown != nullptr) {
+        for (int b = 0; b < 2; b++)
+            Approach(h.deg[b], 0.0, EASE_DEG_PER_STEP);
+        Approach(h.slide, 0.0, EASE_CM_PER_STEP);
+        if (h.deg[0] == 0.0 && h.deg[1] == 0.0 && h.slide == 0.0)
+            h.shown = h.target;   // plain now; the target (if any) eases in from the next step
+    } else if (h.target != nullptr) {
+        h.shown = h.target;
+        h.deg[0] = h.deg[1] = h.slide = 0;
+        for (int b = 0; b < 2; b++)
+            Approach(h.deg[b], TargetDeg(h.target, b), EASE_DEG_PER_STEP);
+        Approach(h.slide, TargetSlide(h.target), EASE_CM_PER_STEP);
+    }
+}
+
+// One hand's tick: what to fit, what landed, the easing and the reshape.
 // main_seat: the main hand's seat; the left hand takes its mirror. A gun is
 // fitted on the hand's gun seat while the hand is moved onto it
 // (weapongrip::GunSeatForHand), and otherwise left plain.
@@ -709,7 +732,7 @@ inline void StepHand(int side, const D3DMATRIX& main_seat, const eyeheight::Chan
     if (gun && vrmod::config.gun_seat == 1)
         gun_seat = weapongrip::GunSeatForHand(side, ikarms::Active());
     if (!pending)
-        h.pending_passes = 0;
+        h.pending_ticks = 0;
     if (weapongrip::weapons_hidden) {
         WantNothing(side, "weapons are not drawn on this floor");
     } else if (!captured && !pending) {
@@ -775,32 +798,13 @@ inline void StepHand(int side, const D3DMATRIX& main_seat, const eyeheight::Chan
     if (h.shown != nullptr && (h.shown->key.mesh_hash != mesh_hash ||
                                h.shown->key.mesh_points != (uint32_t)hw.mesh->vertex_count))
         DropShown(side);
-    // Ease: toward the target's numbers when the two fits pose alike, else
-    // back to plain first and then over to the target.
-    if (h.shown != nullptr && h.target != nullptr &&
-        (h.shown == h.target || SamePose(h.shown->fit.pose, h.target->fit.pose))) {
-        h.shown = h.target;
-        for (int b = 0; b < 2; b++)
-            Approach(h.deg[b], TargetDeg(h.target, b), EASE_DEG_PER_PASS);
-        Approach(h.slide, TargetSlide(h.target), EASE_CM_PER_PASS);
-    } else if (h.shown != nullptr) {
-        for (int b = 0; b < 2; b++)
-            Approach(h.deg[b], 0.0, EASE_DEG_PER_PASS);
-        Approach(h.slide, 0.0, EASE_CM_PER_PASS);
-        if (h.deg[0] == 0.0 && h.deg[1] == 0.0 && h.slide == 0.0)
-            h.shown = h.target;   // plain now; the target (if any) eases in from the next pass
-    } else if (h.target != nullptr) {
-        h.shown = h.target;
-        h.deg[0] = h.deg[1] = h.slide = 0;
-        for (int b = 0; b < 2; b++)
-            Approach(h.deg[b], TargetDeg(h.target, b), EASE_DEG_PER_PASS);
-        Approach(h.slide, TargetSlide(h.target), EASE_CM_PER_PASS);
-    }
+    for (int i = 0; i < EASE_STEPS; i++)
+        EaseStep(h);
 
     // At zero and zero the pose is the rest hand bit for bit: nothing to set.
     if (h.shown == nullptr || (h.deg[0] == 0.0 && h.deg[1] == 0.0 && h.slide == 0.0)) {
         if (h.active)
-            hands::IkSetReshape(side, nullptr, nullptr, 0);
+            hands::IkSetReshape(side, nullptr, 0);
         h.active = false;
         return;
     }
@@ -818,17 +822,17 @@ inline void StepHand(int side, const D3DMATRIX& main_seat, const eyeheight::Chan
         for (int k = 0; k < 9; k++)
             turns[side][i][k] = (float)pose_turn[9 * i + k];
     }
-    hands::IkSetReshape(side, moves[side], nullptr, hw.generation, turns[side]);
+    hands::IkSetReshape(side, moves[side], hw.generation, turns[side]);
     h.active = true;
 }
 
 // The plain hands, every request dropped and the cache emptied: what the
-// module leaves behind when it hands the reshape back.
+// module leaves behind when it stops.
 inline void ClearAll() {
     for (int side = 0; side < 2; side++) {
         worker::Cancel(side);
         if (hs[side].active)
-            hands::IkSetReshape(side, nullptr, nullptr, 0);
+            hands::IkSetReshape(side, nullptr, 0);
         hs[side] = HandState();
     }
     cache::Clear();
@@ -839,23 +843,20 @@ inline void ClearAll() {
 // hand_fit on and IK arms active: the fit owns the hands' reshape.
 inline bool Owns() { return vrmod::config.hand_fit != 0 && ikarms::Active(); }
 
-// Once per pass, after the weapon module, the hands' capture state and the
+// Once per game tick, after the weapon module, the hands' capture state and the
 // IK arms.
 inline void Step() {
     if (!Owns()) {
         if (holding) {
             ClearAll();
-            diag::Log("handfit: off (hand_fit %d, IK arms %s): the reshape goes back to the fist closing",
+            diag::Log("handfit: off (hand_fit %d, IK arms %s): the hands keep the game's shape",
                       vrmod::config.hand_fit, ikarms::Active() ? "on" : "off");
         }
-        closefist::Step();
         return;
     }
     if (!holding) {
-        // Take over: the closing's reshapes and state are dropped first.
-        closefist::ClearAll();
         holding = true;
-        diag::Log("handfit: on: the hand is fitted to the held weapon in place of the fist closing "
+        diag::Log("handfit: on: the hand is fitted to the held weapon "
                   "(fingers %s, thumb %s, when nothing clears)",
                   UnclearText(vrmod::config.hand_fit_fingers_unclear, vrmod::config.hand_fit_fingers_unclear_limit).s,
                   UnclearText(vrmod::config.hand_fit_thumb_unclear, vrmod::config.hand_fit_thumb_unclear_limit).s);

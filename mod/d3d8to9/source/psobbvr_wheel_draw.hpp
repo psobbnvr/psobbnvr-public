@@ -33,9 +33,9 @@
 // it. Depth-tested, so the hand and the weapon hide it, unless [wheel]
 // hand_icon_depth_test is 0.
 //
-// Threads: Update runs at BeginScene after the controller and the draws
-// inside the device's draw calls, all on the game's own thread (see
-// psobbvr_wheel.hpp), so the game routines called here (the technique
+// Threads: Update runs at BeginScene after the controller, UpdatePanel also
+// in Present after the game's update, and the draws inside the device's draw
+// calls, all on the game's own thread (see psobbvr_wheel.hpp), so the game routines called here (the technique
 // gate, the name getter) never race the game.
 
 #include <windows.h>
@@ -319,7 +319,7 @@ inline uintptr_t ReadableEntity() {
 }
 
 // The game's technique gate, asked at most once per technique per
-// presented frame (wheel::frame_serial; BeginScene runs twice per frame).
+// game tick (wheel::frame_serial).
 inline unsigned gate_frame[wheelcore::kTechCount];
 inline uintptr_t gate_entity[wheelcore::kTechCount];
 inline bool gate_cached[wheelcore::kTechCount];
@@ -1057,7 +1057,7 @@ inline const char* IconClassKey(int cls) {
 // A further push out along the icon's own normal, whatever the trims, so
 // it never shares depth with the hand's surface (no depth fighting).
 constexpr float ICON_PUSH_M = 0.002f;
-constexpr int FLASH_FRAMES = 8;      // presented frames a fire's flash lasts
+constexpr int FLASH_FRAMES = 8;      // game ticks a fire's flash lasts
 constexpr float FLASH_GROW = 0.25f;  // the icon's extra size at the flash's start
 
 inline bool hand_show = false;  // this pass: an entry to show and the wheel on
@@ -1158,7 +1158,7 @@ inline void UpdateHandIcon() {
     hand_show = true;
 }
 
-// Once per BeginScene pass, after controller::OnFrame (and the input
+// Once per game tick, after controller::OnFrame (and the input
 // side's state for this frame).
 inline void Update() {
     drawn_last_pass = drawn_this_pass;
@@ -1212,6 +1212,8 @@ inline const char* TupleName() {
 }
 
 inline void DrawNow(IDirect3DDevice9* dev, const char* trigger) {
+    const smoothcam::OwnScope own(true);
+    const smoothcam::HandScope stiff(0);
     drawn_this_pass = true;
     D3DMATRIX hand_frame;
     float mesh_scale = 1.0f;
@@ -1348,6 +1350,7 @@ inline void DrawNow(IDirect3DDevice9* dev, const char* trigger) {
     dev->SetTransform(D3DTS_VIEW, &saved_view);
     dev->SetTransform(D3DTS_PROJECTION, &saved_proj);
     dev->SetViewport(&saved_vp);
+    eyestate::Forget();
     dev->SetVertexShader(saved_vs);
     dev->SetPixelShader(saved_ps);
     if (saved_vs != nullptr)

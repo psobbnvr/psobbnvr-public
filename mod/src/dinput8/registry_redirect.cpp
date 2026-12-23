@@ -223,18 +223,6 @@ LSTATUS WINAPI HookCreate(HKEY root, LPCSTR sub, PHKEY out) {
 // written, every launch: the options program can create the key first,
 // and the game will not start without CTRLBUF.
 
-// Last-write time of a key (0 on failure). The game never writes its
-// preferences; option.exe does, into the shared key (it loads none of our
-// DLLs). So when the shared key is newer than ours, its benign
-// preferences are copied over.
-ULONGLONG LastWrite(HKEY key) {
-    FILETIME ft = {};
-    if (RegQueryInfoKeyA(key, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                         nullptr, nullptr, nullptr, &ft) != ERROR_SUCCESS)
-        return 0;
-    return (static_cast<ULONGLONG>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-}
-
 // Copy one value when it has the expected type (and size, when given - a
 // foreign blob must match the stock layout). Returns 1 when copied.
 int CopyValue(HKEY from, HKEY to, const char* name, DWORD want_type, DWORD want_size) {
@@ -323,7 +311,7 @@ void LogSummary() {
 
 const char* SettingsKeyPath() { return g_active ? kNewSettingsKey : kOldSettingsKey; }
 
-void SeedOrSync() {
+void Seed() {
     if (!g_active) return;
     HKEY key = nullptr;
     DWORD disposition = 0;
@@ -343,38 +331,32 @@ void SeedOrSync() {
                       "(the game will not start without CTRLBUF)",
                       kNewSettingsKey, seeded, seeded_names);
 
+    // The shared key's preferences are only a starting point for a new key.
+    // After that the options program's Game options page alone sets ours, and
+    // launchers and option.exe set the shared key, which flat play reads.
+    if (!fresh) {
+        logging::Line("registry: settings key HKCU\\%s (redirect active)", kNewSettingsKey);
+        RegCloseKey(key);
+        return;
+    }
     HKEY old = nullptr;
     if (orig_open_ex(HKEY_CURRENT_USER, kOldSettingsKey, 0, KEY_QUERY_VALUE, &old) != ERROR_SUCCESS) {
-        logging::Line(fresh ? "registry: seeded HKCU\\%s from the stock defaults (no shared key on this machine)"
-                            : "registry: settings key HKCU\\%s (redirect active; no shared key to sync from)",
+        logging::Line("registry: seeded HKCU\\%s from the stock defaults (no shared key on this machine)",
                       kNewSettingsKey);
         RegCloseKey(key);
         return;
     }
-    const ULONGLONG old_time = LastWrite(old);
-    const ULONGLONG our_time = LastWrite(key);
-    // Fresh key: always copy. Existing key: only when the shared key was
-    // written after ours; copying bumps our write time, so once per change.
     // Never copied: WINDOW_MODE and CTRLBUF (they break VR), the account
     // fields and site URLs (another server's).
-    if (fresh || old_time > our_time) {
-        int copied = 0;
-        copied += CopyValue(old, key, "GRAPHICCTRL", REG_BINARY, 36);
-        copied += CopyValue(old, key, "SOUNDCTRL", REG_BINARY, 12);
-        copied += CopyValue(old, key, "FONT_JPN", REG_SZ, 0);
-        copied += CopyValue(old, key, "FOCUS_SOUND", REG_DWORD, 4);
-        copied += CopyValue(old, key, "WORD_WRAP", REG_DWORD, 4);
-        copied += CopyValue(old, key, "ACCOUNT_CHECK", REG_DWORD, 4);
-        if (fresh)
-            logging::Line("registry: seeded HKCU\\%s from the stock defaults + %d preferences copied from the shared key",
-                          kNewSettingsKey, copied);
-        else
-            logging::Line("registry: shared key written %.1f min after ours (option.exe or another install) - %d preferences copied over (graphics, sound, font, focus sound, word wrap, save-account tick)",
-                          (old_time - our_time) / 6e8, copied);
-    } else {
-        logging::Line("registry: settings key HKCU\\%s (redirect active; shared key older, nothing to sync)",
-                      kNewSettingsKey);
-    }
+    int copied = 0;
+    copied += CopyValue(old, key, "GRAPHICCTRL", REG_BINARY, 36);
+    copied += CopyValue(old, key, "SOUNDCTRL", REG_BINARY, 12);
+    copied += CopyValue(old, key, "FONT_JPN", REG_SZ, 0);
+    copied += CopyValue(old, key, "FOCUS_SOUND", REG_DWORD, 4);
+    copied += CopyValue(old, key, "WORD_WRAP", REG_DWORD, 4);
+    copied += CopyValue(old, key, "ACCOUNT_CHECK", REG_DWORD, 4);
+    logging::Line("registry: seeded HKCU\\%s from the stock defaults + %d preferences copied from the shared key",
+                  kNewSettingsKey, copied);
     RegCloseKey(old);
     RegCloseKey(key);
 }

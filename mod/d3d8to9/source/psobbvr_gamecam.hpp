@@ -24,7 +24,11 @@
 // being rebuilt) nothing is written and the renderer appends the pose to
 // the game's view instead.
 //
-// Called from BeginScene and from Present right after WaitPoses.
+// Called three times per game tick: from Present before the frame is
+// submitted, the first placement after the game's update, where the tick's
+// easing is done and the HUD is placed for the frame; from Present right
+// after WaitPoses; and from the BeginScene that follows. The game's update
+// does not run in between.
 
 #include <cmath>
 #include <cstdint>
@@ -58,13 +62,14 @@ constexpr uintptr_t CAMERA_UPDATE_ORIGINAL = 0x004D386C;
 // The update's third sub-call (0x004D3EF4) is not hooked: the renderer
 // doesn't use the game's derived camera state, only audio and culling do.
 
-// The warm-up window after a map change: this many consecutive good Apply()
-// calls (twice per frame, ~0.4 s), long enough for the game's spawn
+// The warm-up window after a map change: this many game ticks (~0.27 s) of
+// good Apply() calls, three per tick, long enough for the game's spawn
 // placement to land (the floor id can flip a few frames before
 // position/facing). With [vr] warmup_drive the view is driven through the
 // window and its yaw snaps to the live facing, so a late facing write lands
 // at once under the arrival fade; with 0 nothing is written until it ends.
-constexpr int SETTLE_APPLIES = 24;
+constexpr int SETTLE_TICKS = 8;
+constexpr int SETTLE_APPLIES = 3 * SETTLE_TICKS;
 
 // The game's view matrix slot (filled by 0x0082F130, then
 // SetTransform(D3DTS_VIEW, &slot) at 0x0082F1A2); the pointer identifies
@@ -111,15 +116,45 @@ inline float anchor_hx = 0.0f, anchor_hz = -1.0f;
 
 // Yaw follow: the seated forward, smoothed toward the
 // character's facing, so turning the character turns the view. Vector
-// smoothing avoids angle wraparound; an exact 180 snaps.
+// smoothing avoids angle wraparound; an exact 180 snaps. Each game tick
+// takes FOLLOW_STEPS steps of FOLLOW_ALPHA, closing 49% of a small gap
+// (~0.15 s settle). One step of that size is not the same thing: on a wide
+// gap a blend and renormalize turns further in small steps than in one.
+// In a steady turn the view runs behind the character by the time
+// FollowDelayMs gives, 35 ms.
 inline float follow_dx = 0.0f, follow_dz = -1.0f;
-constexpr float FOLLOW_ALPHA = 0.2f;  // per Apply (~2x/frame): ~0.2 s settle
+constexpr float FOLLOW_ALPHA = 0.2f;
+constexpr int FOLLOW_STEPS = 3;
+inline float follow_alpha = FOLLOW_ALPHA;  // 1 = no easing
+
+inline float FollowDelayMs(float alpha) {
+    const float left = powf(1.0f - alpha, (float)FOLLOW_STEPS);  // of the gap, after a tick
+    return 1000.0f / 30.0f * left / (1.0f - left);
+}
+
+// Eases the unit direction (x, z) toward (tx, tz) by `steps` steps of
+// `alpha`; a blend with no direction left (mid-180) snaps to (sx, sz).
+inline void EaseDirection(float& x, float& z, float tx, float tz, float sx, float sz,
+                          int steps, float alpha = FOLLOW_ALPHA) {
+    for (int i = 0; i < steps; i++) {
+        x += (tx - x) * alpha;
+        z += (tz - z) * alpha;
+        const float n = sqrtf(x * x + z * z);
+        if (n > 0.05f) {
+            x /= n;
+            z /= n;
+        } else {
+            x = sx;
+            z = sz;
+        }
+    }
+}
 
 // HUD lock ([vr] hud_lock): the level forward direction the HUD faces
 // (tracking space), sent each Apply (VRInterface::SetHudAnchor). Both
 // modes use the view's forward, which only stick turns move. Mode 1 is
-// smoothed with FOLLOW_ALPHA, or with head_move 2 follows the head through
-// a dead zone (HudGazeFollow). Recenter re-seeds.
+// smoothed like the yaw follow, or with head_move 2 follows the head
+// through a dead zone (HudGazeFollow). Recenter re-seeds.
 inline float hud_fx = 0.0f, hud_fz = -1.0f;
 inline bool hud_reseed = true;
 
@@ -153,11 +188,17 @@ inline float YawBetween(float ax, float az, float bx, float bz) {
     return atan2f(ax * bz - az * bx, ax * bx + az * bz);
 }
 
+
 // One step of the gaze follow on hud_fx/hud_fz; head = the tracking-space
-// head pose.
-inline void HudGazeFollow(const D3DMATRIX& head) {
-    const double now = vrmod::NowSeconds();
-    float dt = hud_gaze_prev_t > 0.0 ? static_cast<float>(now - hud_gaze_prev_t) : 0.0f;
+// head pose, ticks as in Apply.
+inline void HudGazeFollow(const D3DMATRIX& head, int ticks) {
+    // With the smooth camera every update is shown for the same time, however
+    // unevenly the updates come: all of it goes to the one call per update
+    // that eases. Else the time since the last call.
+    const double now = vrmod::NowSeconds(), span = vrmod::Get()->UpdateSpan();
+    float dt = 0.0f;
+    if (hud_gaze_prev_t > 0.0)
+        dt = static_cast<float>(span <= 0.0 ? now - hud_gaze_prev_t : ticks > 0 ? span : 0.0);
     hud_gaze_prev_t = now;
     if (dt > 0.1f)
         dt = 0.1f;  // a hitch must not count as a long look away
@@ -303,11 +344,10 @@ inline int32_t look_yaw_bams = 0;
 // run animation leans the head forward and would show the torso.
 inline float prev_feet[3] = {};
 inline bool prev_feet_valid = false;
-inline float run_smooth = 0.0f;
-// Per-Apply feet step at full run (about half the per-frame step); full
-// lean at or above it.
-constexpr float RUN_STEP_FULL = 0.25f;
-constexpr float RUN_ALPHA = 0.08f;  // ~0.5 s ramp
+inline float run_smooth = 0.0f;  // the feet's step per game tick, smoothed
+// The step per tick (units) that gives the full lean; a full run is ~1.5.
+constexpr float RUN_STEP_FULL = 0.8171f;
+constexpr float RUN_ALPHA = 0.2213f;  // per game tick: 63% in ~0.13 s
 
 // Head pose in world space this frame (seated pose x anchor), valid while
 // written_this_frame. stereo::BeginEye builds the eye views from it and
@@ -469,7 +509,11 @@ inline bool SubstituteGameView(const D3DMATRIX *source, D3DMATRIX &out) {
     return true;
 }
 
-inline void Apply() {
+// Places the camera. ticks: the game ticks to ease the smoothed parts by (the
+// yaw follow, the HUD lock, the run lean); 0 places it again where they stand.
+// The HUD's gaze follow goes by the clock at every call, or with the smooth
+// camera by the time an update is shown, where ticks > 0.
+inline void Apply(int ticks) {
     // Only goes true again if everything below resolves, so the update
     // hook and the renderer never act on stale state.
     written_this_frame = false;
@@ -681,16 +725,8 @@ inline void Apply() {
             follow_dz = target_fz;
             snap_view = false;
         } else {
-            follow_dx += (target_fx - follow_dx) * FOLLOW_ALPHA;
-            follow_dz += (target_fz - follow_dz) * FOLLOW_ALPHA;
-        }
-        const float norm = sqrtf(follow_dx * follow_dx + follow_dz * follow_dz);
-        if (norm > 0.05f) {
-            follow_dx /= norm;
-            follow_dz /= norm;
-        } else {  // degenerate mid-180: snap
-            follow_dx = live_fx;
-            follow_dz = live_fz;
+            EaseDirection(follow_dx, follow_dz, target_fx, target_fz, live_fx, live_fz,
+                          ticks * FOLLOW_STEPS, follow_alpha);
         }
         fwd_dx = follow_dx;
         fwd_dz = follow_dz;
@@ -738,18 +774,9 @@ inline void Apply() {
             hud_reseed = false;
             HudGazeReset();
         } else if (gaze_follow) {
-            HudGazeFollow(head);
+            HudGazeFollow(head, ticks);
         } else {
-            hud_fx += (tx - hud_fx) * FOLLOW_ALPHA;
-            hud_fz += (tz - hud_fz) * FOLLOW_ALPHA;
-            const float hn = sqrtf(hud_fx * hud_fx + hud_fz * hud_fz);
-            if (hn > 0.05f) {
-                hud_fx /= hn;
-                hud_fz /= hn;
-            } else {  // degenerate mid-180: snap
-                hud_fx = tx;
-                hud_fz = tz;
-            }
+            EaseDirection(hud_fx, hud_fz, tx, tz, tx, tz, ticks * FOLLOW_STEPS);
         }
         vrmod::Get()->SetHudAnchor(vrmod::config.hud_lock != 0, hud_fx, hud_fz);
     }
@@ -787,7 +814,8 @@ inline void Apply() {
     // run_down_m, ramped by smoothed feet speed. Warps are ignored.
     if (vrmod::config.run_forward_m != 0.0f ||
         vrmod::config.run_down_m != 0.0f) {
-        run_smooth += (step - run_smooth) * RUN_ALPHA;
+        for (int i = 0; i < ticks; i++)
+            run_smooth += (step / ticks - run_smooth) * RUN_ALPHA;
         float lean = run_smooth / RUN_STEP_FULL;
         if (lean > 1.0f)
             lean = 1.0f;

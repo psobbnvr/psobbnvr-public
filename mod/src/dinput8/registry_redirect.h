@@ -20,10 +20,9 @@ void LogSummary();
 const char* SettingsKeyPath();
 
 // Create the redirected key and write any missing stock values
-// (common/registry_seed.h), then copy the benign preferences (graphics,
-// sound, font, focus sound, word wrap, save-account tick) from the shared
-// key when it is newer - option.exe writes the shared key and cannot be
-// redirected. No-op when the redirect is off.
-void SeedOrSync();
+// (common/registry_seed.h). Only when the key is new, also copy the benign
+// preferences (graphics, sound, font, focus sound, word wrap, save-account
+// tick) from the shared key. No-op when the redirect is off.
+void Seed();
 
 } // namespace regredirect

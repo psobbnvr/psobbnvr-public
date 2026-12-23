@@ -17,10 +17,46 @@
 // what frame N+1 renders with, and SubmitFrame(N+1) runs before
 // WaitPoses(N+1) refreshes the cache.
 //
+// With the smooth camera (Config::smooth_camera) a thread of ours, the
+// frame thread, owns xrWaitFrame / xrBeginFrame / xrEndFrame instead and
+// runs them at every display refresh; the game thread never waits for the
+// display:
+//   SubmitFrame  = copy the stacked pictures and the HUD and menu images
+//                  into textures of ours (a bank), wait until that copy is
+//                  finished, and publish the update: its pictures' poses
+//                  and the other layers.
+//   frame thread = each refresh, show the picture made for it: copy it into
+//                  the eyes' swapchains, draw the HUD, menus and panels over
+//                  it (PaintQuads), end the frame with the poses it was
+//                  drawn from.
+//   WaitPoses    = pump XR events, sync actions, plan which refreshes the
+//                  next update is for (psobbvr_smoothplan.hpp), and locate
+//                  the head for the time of each of its pictures.
+//
+// Two locks, and two D3D11 devices, keep the game thread clear of the
+// display:
+//   lock_        covers the runtime's D3D11 context, every swapchain call and
+//                xrBeginFrame / xrEndFrame. The runtime may use the context
+//                inside those calls, and only one thread may be in it. The
+//                calls can block for much of a refresh, so the frame thread
+//                has this lock most of the time, and the game thread takes
+//                it for rare things only: creating or destroying a
+//                swapchain, attaching the game's textures.
+//   share_       covers what the threads tell each other: the published
+//                updates, times, counters. Held for microseconds. Taken
+//                inside lock_, never the other way round.
+//   own_device_  a second D3D11 device, the game thread's alone, copies out
+//                of the game's textures. On the runtime's context that copy
+//                could sit behind the compositor's waits while the game
+//                already draws over the source.
+// xrWaitFrame is made without a lock. The frame thread never logs: it
+// leaves its last error for the game thread to report.
+//
 // Colors: the game's output is display-referred sRGB in UNORM textures
 // (OpenVR path submits ColorSpace_Gamma). Equivalent here: an sRGB-typed
 // swapchain + CopyResource (same-typeless-family copies preserve bits; the
-// sRGB type only changes interpretation). No shaders anywhere.
+// sRGB type only changes interpretation). Shaders only in PaintQuads, which
+// blends as the compositor does.
 //
 // openxr_loader.dll is delay-loaded and vendored like openvr_api.dll: a
 // missing DLL or missing 32-bit runtime registration degrades to "VR
@@ -32,12 +68,18 @@
 // (psobbvr-vr.log, always on); probe::Log writes only on probe-armed
 // launches.
 #include "psobbvr_log.hpp"
+#include "psobbvr_perf.hpp"
+#include "psobbvr_smoothplan.hpp"
+#include "psobbvr_quadpaint.hpp"
 
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <memory>
 #include <vector>
 
 #define XR_USE_PLATFORM_WIN32
@@ -47,6 +89,7 @@
 #include <tlhelp32.h>
 
 namespace vrmod {
+
 
 namespace {
 
@@ -69,6 +112,38 @@ int ProcessRunning(const char* exe_name) {
     }
     CloseHandle(snap);
     return found;
+}
+
+// Does the OpenXR loader ignore its environment variables in this process?
+// It does above medium integrity (elevated); same test as the loader's own.
+bool LoaderIgnoresEnvironment() {
+    bool ignores = false;
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token))
+        return false;
+    alignas(TOKEN_MANDATORY_LABEL) BYTE buffer[sizeof(TOKEN_MANDATORY_LABEL) +
+                                               SECURITY_MAX_SID_SIZE] = {};
+    DWORD size = 0;
+    if (GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer),
+                            &size)) {
+        PSID sid = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buffer)->Label.Sid;
+        if (sid != nullptr) {
+            const DWORD count = *GetSidSubAuthorityCount(sid);
+            ignores = count > 0 && *GetSidSubAuthority(sid, count - 1) >
+                                       SECURITY_MANDATORY_MEDIUM_RID;
+        }
+    }
+    CloseHandle(token);
+    return ignores;
+}
+
+// Is this runtime manifest SteamVR's? Its file is steamxr_win32.json.
+bool IsSteamVRManifest(const char* path) {
+    const char* name = path;
+    for (const char* p = path; *p != '\0'; p++)
+        if (*p == '\\' || *p == '/')
+            name = p + 1;
+    return _strnicmp(name, "steamxr", 7) == 0;
 }
 
 // XR pose (meters, y-up, -z forward - same axes as OpenVR's seated space)
@@ -94,8 +169,33 @@ D3DMATRIX FromXrPose(const XrPosef& pose, float scale) {
     return r;
 }
 
+// Holds a critical section for its scope. Critical sections are recursive,
+// so a holder may call helpers that take the same one.
+class ScopedLock {
+public:
+    explicit ScopedLock(CRITICAL_SECTION* cs) : cs_(cs) { EnterCriticalSection(cs_); }
+    ~ScopedLock() { LeaveCriticalSection(cs_); }
+    ScopedLock(const ScopedLock&) = delete;
+    ScopedLock& operator=(const ScopedLock&) = delete;
+
+private:
+    CRITICAL_SECTION* cs_;
+};
+
+struct Span {
+    void Add(const Span&) {}
+};
+struct Stopwatch {
+    void Lap(Span&) {}
+};
+
 class OpenXRBackend : public VRInterface {
 public:
+    OpenXRBackend() {
+        InitializeCriticalSection(&lock_);
+        InitializeCriticalSection(&share_);
+    }
+
     bool Init(char* error, size_t error_len, bool quiet_probe) override {
         if (ready_) {
             SetStatus("VR already running (OpenXR)");
@@ -129,20 +229,43 @@ public:
         // Log the registered 32-bit runtime before touching it: the Meta
         // Quest Link app silently re-registers its own runtime after
         // updates.
+        char runtime_json[MAX_PATH] = "";
         {
-            char json_path[MAX_PATH] = "";
-            DWORD type = 0, size = sizeof(json_path);
+            DWORD type = 0, size = sizeof(runtime_json) - 1;
             if (RegQueryValueExA(key, "ActiveRuntime", nullptr, &type,
-                                 reinterpret_cast<BYTE*>(json_path), &size) == ERROR_SUCCESS &&
-                type == REG_SZ)
+                                 reinterpret_cast<BYTE*>(runtime_json), &size) == ERROR_SUCCESS &&
+                type == REG_SZ) {
                 diag::Log("openxr: registered 32-bit runtime (HKLM WOW64 "
-                          "ActiveRuntime): %s", json_path);
-            else
+                          "ActiveRuntime): %s", runtime_json);
+            } else {
+                runtime_json[0] = '\0';
                 diag::Log("openxr: 32-bit OpenXR key present but ActiveRuntime "
                           "unreadable");
+            }
         }
         RegCloseKey(key);
         (void)quiet_probe;
+        // XR_RUNTIME_JSON takes the registered runtime's place, except in an
+        // elevated process.
+        {
+            char override_json[MAX_PATH] = "";
+            const DWORD n = GetEnvironmentVariableA("XR_RUNTIME_JSON", override_json,
+                                                    sizeof(override_json));
+            if (n > 0 && n < sizeof(override_json)) {
+                if (LoaderIgnoresEnvironment()) {
+                    diag::Log("openxr: XR_RUNTIME_JSON is set (%s) but ignored: "
+                              "the game runs elevated", override_json);
+                } else {
+                    strcpy_s(runtime_json, override_json);
+                    diag::Log("openxr: XR_RUNTIME_JSON replaces the registered "
+                              "runtime: %s", runtime_json);
+                }
+            }
+        }
+        // An unreadable registration counts as SteamVR's: that keeps the
+        // process check below.
+        const bool steamvr_manifest =
+            runtime_json[0] == '\0' || IsSteamVRManifest(runtime_json);
 
         // SteamVR must already be running. Otherwise xrCreateInstance boots
         // vrserver itself, vrmonitor starts last and hangs in "Startup",
@@ -155,9 +278,15 @@ public:
         // process there, never in Wine's process list, so the check could
         // only fail. A SteamVR that is not running shows up as a failed
         // xrCreateInstance instead.
+        //
+        // Not for another vendor's runtime either: it does not start
+        // SteamVR, and the runtime name check below decides on it.
         if (const char* wine = WineVersion()) {
             diag::Log("openxr: running under Wine %s - the SteamVR process "
                       "check is skipped", wine);
+        } else if (!steamvr_manifest) {
+            diag::Log("openxr: that is not SteamVR's runtime - the SteamVR "
+                      "process check is skipped");
         } else {
             const int running = ProcessRunning("vrserver.exe");
             if (running == 0) {
@@ -207,7 +336,12 @@ public:
         ici.enabledExtensionNames = extensions;
         XrResult xr = xrCreateInstance(&ici, &instance_);
         if (XR_FAILED(xr)) {
-            Fail(error, error_len, "xrCreateInstance failed (%d)", (int)xr);
+            if (steamvr_manifest || WineVersion() != nullptr)
+                Fail(error, error_len, "xrCreateInstance failed (%d)", (int)xr);
+            else
+                Fail(error, error_len,
+                     "The active OpenXR runtime is not SteamVR, and it did not "
+                     "start (xrCreateInstance %d):\n%s", (int)xr, runtime_json);
             return false;
         }
         XrInstanceProperties iprops = {XR_TYPE_INSTANCE_PROPERTIES};
@@ -219,21 +353,25 @@ public:
                    rt_minor, rt_patch);
         diag::Log("openxr: runtime \"%s\" version %u.%u.%u", iprops.runtimeName,
                   rt_major, rt_minor, rt_patch);
-        // Only SteamVR is tested. Any other runtime is refused with a
-        // message naming it, unless [vr] allow_any_runtime=1.
+        // SteamVR's runtime and Virtual Desktop's own (VDXR) are allowed. Any
+        // other is refused with a message naming it, unless [vr]
+        // allow_any_runtime=1.
         const bool is_steamvr = strstr(iprops.runtimeName, "SteamVR") != nullptr;
-        if (!is_steamvr) {
+        const bool is_vdxr =
+            strncmp(iprops.runtimeName, "VirtualDesktopXR", 16) == 0;
+        if (is_vdxr) {
+            diag::Log("openxr: that is Virtual Desktop's own runtime - allowed, "
+                      "SteamVR is not needed");
+        } else if (!is_steamvr) {
             if (config.allow_any_runtime) {
                 diag::Log("openxr: WARNING - runtime is not SteamVR; starting "
                           "anyway because allow_any_runtime=1 (untested path)");
             } else {
                 Fail(error, error_len,
-                     "The active OpenXR runtime is \"%s\", not SteamVR. This mod "
-                     "is only tested on SteamVR. Set SteamVR as the OpenXR "
-                     "runtime (SteamVR Settings > OpenXR); Quest users: the Meta "
-                     "Quest Link app switches the runtime back to its own after "
-                     "updates. (To try it anyway, set allow_any_runtime=1 under "
-                     "[vr] in psobbvr.ini.)",
+                     "The active OpenXR runtime is \"%s\". This mod runs on "
+                     "SteamVR's or Virtual Desktop's: set SteamVR as the OpenXR "
+                     "runtime (SteamVR Settings > OpenXR). (To try it anyway, "
+                     "set allow_any_runtime=1 under [vr] in psobbvr.ini.)",
                      iprops.runtimeName);
                 ShutdownInstanceOnly();
                 return false;
@@ -252,10 +390,17 @@ public:
         sysinfo.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
         xr = xrGetSystem(instance_, &sysinfo, &system_);
         if (XR_FAILED(xr)) {
-            Fail(error, error_len,
-                 "No headset found (xrGetSystem %d). Connect the headset and "
-                 "make sure SteamVR shows it (Quest: connect through Steam "
-                 "Link first), then relaunch.", (int)xr);
+            if (is_steamvr)
+                Fail(error, error_len,
+                     "No headset found (xrGetSystem %d). Connect the headset and "
+                     "make sure SteamVR shows it (Quest: connect through Steam "
+                     "Link first), then relaunch.", (int)xr);
+            else
+                Fail(error, error_len,
+                     "No headset found (xrGetSystem %d). The active OpenXR "
+                     "runtime is \"%s\": connect the headset through it first, "
+                     "or set SteamVR as the OpenXR runtime (SteamVR Settings > "
+                     "OpenXR), then relaunch.", (int)xr, iprops.runtimeName);
             ShutdownInstanceOnly();
             return false;
         }
@@ -285,10 +430,23 @@ public:
             ShutdownInstanceOnly();
             return false;
         }
-        if (!CreateDeviceOnLuid(reqs.adapterLuid)) {
+        if (!CreateDeviceOnLuid(reqs.adapterLuid, d3d11_device_, d3d11_context_)) {
             Fail(error, error_len, "D3D11 device creation failed");
             ShutdownInstanceOnly();
             return false;
+        }
+        // The smooth camera's own device; its thread starts once the session
+        // is running.
+        thread_mode_ = config.smooth_camera >= 1 && !thread_left_.load();
+        if (thread_mode_) {
+            thread_mode_ = CreateDeviceOnLuid(reqs.adapterLuid, own_device_,
+                                              own_context_);
+            diag::Log(thread_mode_
+                          ? "openxr: smooth camera on, at most %d pictures per game "
+                            "update - a frame thread will run the frame loop"
+                          : "openxr: smooth camera off: no second D3D11 device for "
+                            "its %d pictures",
+                      PictureLimit());
         }
 
         XrGraphicsBindingD3D11KHR binding = {XR_TYPE_GRAPHICS_BINDING_D3D11_KHR};
@@ -334,6 +492,9 @@ public:
     }
 
     void Shutdown() override {
+        // The thread first: it uses the session, the spaces and the
+        // swapchains released below.
+        StopFrameThread();
         ReleaseSwapchains();
         ReleaseEyeTextures();
         ReleaseHudTexture();
@@ -346,6 +507,9 @@ public:
         if (view_space_ != XR_NULL_HANDLE) { xrDestroySpace(view_space_); view_space_ = XR_NULL_HANDLE; }
         if (local_space_ != XR_NULL_HANDLE) { xrDestroySpace(local_space_); local_space_ = XR_NULL_HANDLE; }
         if (session_ != XR_NULL_HANDLE) { xrDestroySession(session_); session_ = XR_NULL_HANDLE; }
+        painter_.Release();
+        if (own_context_) { own_context_->Release(); own_context_ = nullptr; }
+        if (own_device_) { own_device_->Release(); own_device_ = nullptr; }
         if (d3d11_context_) { d3d11_context_->Release(); d3d11_context_ = nullptr; }
         if (d3d11_device_) { d3d11_device_->Release(); d3d11_device_ = nullptr; }
         ShutdownInstanceOnly();
@@ -359,11 +523,25 @@ public:
     bool Ready() const override { return ready_; }
 
     bool AttachEyeTextures(HANDLE shared_wide,
-                           UINT eye_width, UINT eye_height) override {
+                           UINT eye_width, UINT eye_height, int pictures) override {
         if (!ready_ || d3d11_device_ == nullptr)
             return false;
+        wide_handle_ = shared_wide;
+        if (!AttachEyes(shared_wide, eye_width, eye_height))
+            return false;
+        if (thread_mode_ && !CreateBanks(pictures))
+            LeaveThreadMode("no room for its pictures");
+        SetStatus("OpenXR running, eyes %ux%u attached (double-wide source)",
+                  eye_width, eye_height);
+        probe::Log("openxr: attached double-wide eye texture (eye %ux%u), swapchain fmt %lld",
+                   eye_width, eye_height, (long long)swapchain_format_);
+        return wide_texture_ != nullptr;
+    }
+
+    bool AttachEyes(HANDLE shared_wide, UINT eye_width, UINT eye_height) {
+        GameLock lock(*this);
         ReleaseEyeTextures();
-        const HRESULT hr = d3d11_device_->OpenSharedResource(
+        const HRESULT hr = SourceDevice()->OpenSharedResource(
             shared_wide, __uuidof(ID3D11Texture2D),
             reinterpret_cast<void**>(&wide_texture_));
         if (FAILED(hr) || wide_texture_ == nullptr) {
@@ -374,13 +552,7 @@ public:
         }
         // Swapchains stay per-eye-sized; SubmitFrame copies each half of
         // the wide texture into its eye's swapchain image.
-        if (!CreateSwapchains(eye_width, eye_height))
-            return false;
-        SetStatus("OpenXR running, eyes %ux%u attached (double-wide source)",
-                  eye_width, eye_height);
-        probe::Log("openxr: attached double-wide eye texture (eye %ux%u), swapchain fmt %lld",
-                   eye_width, eye_height, (long long)swapchain_format_);
-        return true;
+        return CreateSwapchains(eye_width, eye_height);
     }
 
     // ---- dedicated HUD quad layer -----------------------------------------
@@ -397,7 +569,8 @@ public:
             probe::Log("openxr: hud attach before eye attach - skipped");
             return false;
         }
-        const HRESULT hr = d3d11_device_->OpenSharedResource(
+        hud_handle_ = shared;
+        const HRESULT hr = SourceDevice()->OpenSharedResource(
             shared, __uuidof(ID3D11Texture2D),
             reinterpret_cast<void**>(&hud_texture_));
         if (FAILED(hr) || hud_texture_ == nullptr) {
@@ -407,7 +580,8 @@ public:
         }
         if (!CreateOneSwapchain(width, height, hud_swapchain_,
                                 hud_swapchain_image_,
-                                hud_swapchain_image_count_)) {
+                                hud_swapchain_image_count_) ||
+            !CreateStages(&Bank::hud, hud_texture_)) {
             probe::Log("openxr: hud swapchain creation failed");
             ReleaseHudTexture();
             return false;
@@ -442,7 +616,8 @@ public:
             probe::Log("openxr: menu attach before eye attach - skipped");
             return false;
         }
-        const HRESULT hr = d3d11_device_->OpenSharedResource(
+        menu_handle_ = shared;
+        const HRESULT hr = SourceDevice()->OpenSharedResource(
             shared, __uuidof(ID3D11Texture2D),
             reinterpret_cast<void**>(&menu_texture_));
         if (FAILED(hr) || menu_texture_ == nullptr) {
@@ -452,7 +627,8 @@ public:
         }
         if (!CreateOneSwapchain(width, height, menu_swapchain_,
                                 menu_swapchain_image_,
-                                menu_swapchain_image_count_)) {
+                                menu_swapchain_image_count_) ||
+            !CreateStages(&Bank::menu, menu_texture_)) {
             probe::Log("openxr: menu swapchain creation failed");
             ReleaseMenuTexture();
             return false;
@@ -485,36 +661,57 @@ public:
     // one quad per panel slot, and the two hand rays.
     static constexpr uint32_t kMaxSubmitLayers = 5 + kPanelSlots + 2;
 
-    bool SubmitFrame() override {
-        if (!ready_ || !session_running_ || !frame_open_ ||
-            wide_texture_ == nullptr || swapchain_[0] == XR_NULL_HANDLE)
+    // The game thread's own loop: copy one eye's half of the wide target into
+    // that eye's swapchain.
+    bool CopyEye(int eye) {
+        uint32_t index = 0;
+        XrSwapchainImageAcquireInfo acquire = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+        if (XR_FAILED(xrAcquireSwapchainImage(swapchain_[eye], &acquire, &index)))
             return false;
-        frame_open_ = false;  // this frame ends now, success or not
-
-        XrCompositionLayerProjectionView proj_views[2];
-        for (int eye = 0; eye < 2; eye++) {
-            uint32_t index = 0;
-            XrSwapchainImageAcquireInfo acquire = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-            if (XR_FAILED(xrAcquireSwapchainImage(swapchain_[eye], &acquire, &index)))
-                return EndFrameEmpty();
-            XrSwapchainImageWaitInfo wait = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-            wait.timeout = XR_INFINITE_DURATION;
-            if (XR_FAILED(xrWaitSwapchainImage(swapchain_[eye], &wait))) {
-                XrSwapchainImageReleaseInfo release = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-                xrReleaseSwapchainImage(swapchain_[eye], &release);
-                return EndFrameEmpty();
-            }
-            // The bridge: game's D3D9Ex wide target -> (shared handle,
-            // already flushed by the caller) -> D3D11 copy of this eye's
-            // HALF into the runtime's swapchain image.
-            const D3D11_BOX src_box = { eye_width_ * (UINT)eye, 0, 0,
-                                        eye_width_ * (UINT)(eye + 1), eye_height_, 1 };
-            d3d11_context_->CopySubresourceRegion(swapchain_image_[eye][index], 0,
-                                                  0, 0, 0,
-                                                  wide_texture_, 0, &src_box);
+        XrSwapchainImageWaitInfo wait = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+        wait.timeout = XR_INFINITE_DURATION;
+        if (XR_FAILED(xrWaitSwapchainImage(swapchain_[eye], &wait))) {
             XrSwapchainImageReleaseInfo release = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             xrReleaseSwapchainImage(swapchain_[eye], &release);
+            return false;
+        }
+        // The bridge: game's D3D9Ex wide target -> (shared handle,
+        // already flushed by the caller) -> D3D11 copy of this eye's
+        // HALF into the runtime's swapchain image.
+        const D3D11_BOX src_box = { eye_width_ * (UINT)eye, 0, 0,
+                                    eye_width_ * (UINT)(eye + 1), eye_height_, 1 };
+        d3d11_context_->CopySubresourceRegion(swapchain_image_[eye][index], 0,
+                                              0, 0, 0,
+                                              wide_texture_, 0, &src_box);
+        XrSwapchainImageReleaseInfo release = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        xrReleaseSwapchainImage(swapchain_[eye], &release);
+        return true;
+    }
 
+    bool SubmitFrame() override {
+        // With the frame thread this publishes the update instead of ending
+        // a frame.
+        const bool threaded = thread_ != nullptr;
+        if (!ready_ || !session_running_ || (!threaded && !frame_open_) ||
+            wide_texture_ == nullptr || swapchain_[0] == XR_NULL_HANDLE)
+            return false;
+        if (threaded)
+            ReportFrameThread();
+        frame_open_ = false;  // this frame ends now, success or not
+
+        const bool placed = threaded && DrawnFromPlan();
+        if (threaded)
+            FollowLoad(placed);
+        // Fewer pictures a second than updates: none of this one's is due.
+        if (placed && plan_.Empty())
+            return PassUpdate();
+        const int pictures = placed ? plan_.count : 1;
+        if (threaded && !BeginUpdate(pictures))
+            return false;
+        XrCompositionLayerProjectionView proj_views[2];
+        for (int eye = 0; eye < 2; eye++) {
+            if (!threaded && !CopyEye(eye))
+                return EndFrameEmpty();
             proj_views[eye] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
             proj_views[eye].pose = render_view_[eye].pose;  // HONEST: what the game rendered with
             proj_views[eye].fov = render_view_[eye].fov;
@@ -599,6 +796,7 @@ public:
         // alpha 0 vanish; visible draws need real coverage alpha
         // (stereo::ApplyHudLayerAlpha).
         XrCompositionLayerQuad quad = {XR_TYPE_COMPOSITION_LAYER_QUAD};
+        hud_locked_ = false;
         const bool want_hud_quad = menu_frame ? menu_above_visible_ : hud_visible_;
         if (want_hud_quad && hud_texture_ != nullptr &&
             hud_swapchain_ != XR_NULL_HANDLE &&
@@ -616,21 +814,13 @@ public:
                 // HUD lock: in LOCAL space, hud_distance_m from the head
                 // along the published forward (Config::hud_lock), dropped
                 // by drop = -hud_height_deg below the horizon and facing the
-                // head. Yaw about +y (the quad's local -z is its forward, so
-                // theta = atan2(-fx, -fz)), then pitch about the quad's own x
-                // by -drop so its face points back at the eye: q = yaw*pitch.
+                // head. The frame thread places it anew for each refresh.
                 const float d = config.hud_distance_m;
-                const float theta = atan2f(-hud_anchor_fx_, -hud_anchor_fz_);
-                const float drop = -config.hud_height_deg * (3.14159265f / 180.0f);
-                const float ys = sinf(0.5f * theta), yc = cosf(0.5f * theta);
-                const float ps = -sinf(0.5f * drop), pc = cosf(0.5f * drop);
-                const float ahead = d * cosf(drop);
+                hud_locked_ = true;
+                hud_place_.distance = d;
+                hud_place_.drop = -config.hud_height_deg * (3.14159265f / 180.0f);
                 quad.space = local_space_;
-                quad.pose.orientation = {yc * ps, ys * pc, -ys * ps, yc * pc};
-                quad.pose.position = {
-                    head_xr_pose_.position.x + hud_anchor_fx_ * ahead,
-                    head_xr_pose_.position.y - d * sinf(drop),
-                    head_xr_pose_.position.z + hud_anchor_fz_ * ahead};
+                quad.pose = hud_place_.At(head_xr_pose_.position, HudYaw());
                 quad.size.width = 2.0f * d *
                                   tanf(config.hud_width_deg * (3.14159265f / 360.0f));
                 quad.size.height = quad.size.width * (480.0f / 640.0f);
@@ -660,7 +850,7 @@ public:
                        tune_swapchain_ != XR_NULL_HANDLE &&
                        CopyIntoSwapchain(tune_swapchain_,
                                          tune_swapchain_image_,
-                                         tune_texture_)) {
+                                         tune_texture_, &tune_upload_)) {
                 tune.layerFlags =
                     XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
                 tune.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -686,7 +876,7 @@ public:
         if (tele_visible_ && tele_texture_ != nullptr &&
             tele_swapchain_ != XR_NULL_HANDLE &&
             CopyIntoSwapchain(tele_swapchain_, tele_swapchain_image_,
-                              tele_texture_)) {
+                              tele_texture_, &tele_upload_)) {
             tele.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
             tele.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
             tele.subImage.swapchain = tele_swapchain_;
@@ -715,7 +905,8 @@ public:
                 p.space_hand < 0 ? local_space_ : grip_space_[p.space_hand];
             if (!p.visible || p.texture == nullptr ||
                 p.swapchain == XR_NULL_HANDLE || space == XR_NULL_HANDLE ||
-                !CopyIntoSwapchain(p.swapchain, p.swapchain_image, p.texture))
+                !CopyIntoSwapchain(p.swapchain, p.swapchain_image, p.texture,
+                                   &p.upload))
                 continue;
             panel.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
             panel.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -787,12 +978,19 @@ public:
             layer_count++;
         }
 
-        XrFrameEndInfo end = {XR_TYPE_FRAME_END_INFO};
-        end.displayTime = predicted_display_time_;
-        end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-        end.layerCount = layer_count;
-        end.layers = layers;
-        const XrResult xr = xrEndFrame(session_, &end);
+        XrResult xr = XR_SUCCESS;
+        if (threaded) {
+            if (!FinishCopies())
+                return false;
+            xr = PublishUpdate(pictures, placed, layers, layer_count);
+        } else {
+            XrFrameEndInfo end = {XR_TYPE_FRAME_END_INFO};
+            end.displayTime = predicted_display_time_;
+            end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+            end.layerCount = layer_count;
+            end.layers = layers;
+            xr = xrEndFrame(session_, &end);
+        }
         LogSubmit(xr, layers, layer_names, layer_count);
         if (XR_FAILED(xr)) {
             if (xr != last_submit_error_) {
@@ -825,6 +1023,10 @@ public:
         PumpEvents();
         if (!session_running_)
             return;
+        if (thread_ != nullptr) {
+            PosesForNextUpdate();
+            return;
+        }
         if (frame_open_) {
             // SubmitFrame was skipped (e.g. targets not attached yet):
             // close the dangling frame so wait/begin stay paired.
@@ -832,8 +1034,10 @@ public:
         }
         XrFrameState state = {XR_TYPE_FRAME_STATE};
         XrFrameWaitInfo wait = {XR_TYPE_FRAME_WAIT_INFO};
+        PERF_NEXT(XrWait);  // the caller's block closes it on every return
         if (XR_FAILED(xrWaitFrame(session_, &wait, &state)))
             return;
+        PERF_NEXT(WaitPoses);
         XrFrameBeginInfo begin = {XR_TYPE_FRAME_BEGIN_INFO};
         if (XR_FAILED(xrBeginFrame(session_, &begin)))
             return;
@@ -843,9 +1047,13 @@ public:
         // Controller state once per frame, before the view locates so their
         // keep-last-pose early returns never starve input.
         SyncActions();
+        LocatePoses();
+    }
 
-        // Locate what the game will render the NEXT frame with; these same
-        // values are what SubmitFrame stamps on that frame's layer.
+    // Locate what the game will render the NEXT frame with, for
+    // predicted_display_time_; these same values are what SubmitFrame stamps
+    // on that frame's layer.
+    void LocatePoses() {
         XrViewState view_state = {XR_TYPE_VIEW_STATE};
         XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
         XrViewLocateInfo locate = {XR_TYPE_VIEW_LOCATE_INFO};
@@ -925,6 +1133,56 @@ public:
 
     void GetEyeToHead(int eye, D3DMATRIX& out) override {
         out = eye_to_head_[eye & 1];
+    }
+
+    int PlannedPictures() override { return Between() ? plan_.count : 1; }
+
+    float PictureFraction(int picture) override {
+        if (!Between() || picture < 0 || picture >= plan_.count)
+            return 1.0f;
+        plan_asked_ = true;
+        return (float)plan_.fraction[StepOf(picture)];
+    }
+
+    int WantedPictures() override {
+        if (!thread_mode_)
+            return 1;
+        ScopedLock share(&share_);
+        if (thread_ == nullptr || grid_.index < 20)
+            return 0;
+        return smoothplan::Wanted(grid_.period, PictureLimit());
+    }
+
+    void SetPictureDivider(int refreshes) override { divider_least_ = refreshes; }
+
+    void SetQuadPainting(bool on) override { paint_quads_.store(on); }
+    void SetHudSmoothing(bool on) override { smooth_hud_.store(on); }
+
+    double UpdateSpan() const override {
+        return thread_ != nullptr && plan_.valid ? planner_.Length() : 0.0;
+    }
+
+
+    void NoteUpdateWork(double seconds) override { update_work_ = seconds; }
+    void SetPictureGovernor(bool on) override { govern_ = on; }
+
+    // Kept until changed. Only the frame thread shows more than one.
+    void SetPictureCount(int count) override { picture_count_ = count; }
+
+    bool GetPictureHead(int picture, D3DMATRIX& out) override {
+        if (picture == 0)
+            return GetHeadPose(out);
+        if (!Between() || picture < 0 || picture >= plan_.count)
+            return false;
+        out = between_head_[picture];
+        return true;
+    }
+
+    bool GetPictureHand(int picture, int hand, D3DMATRIX& out) override {
+        if (!Between() || picture < 0 || picture >= plan_.count || !picture_hand_valid_[hand & 1])
+            return false;
+        out = picture_hand_[picture][hand & 1];
+        return true;
     }
 
     bool PollRecentered() override {
@@ -1031,9 +1289,8 @@ public:
 
     // Tuning readout (psobbvr_hotkeys.hpp): rasterize two text lines into
     // a small texture shown as a head-locked quad below the HUD for
-    // `seconds`. Render thread (as SubmitFrame), so no locking; swapchain
-    // and texture are created on first use and live until
-    // ReleaseSwapchains.
+    // `seconds`. Render thread, as SubmitFrame; the swapchain and texture are
+    // created on first use and live until ReleaseSwapchains.
     void ShowTuneText(const char* line1, const char* line2,
                       float seconds) override {
         if (!ready_ || d3d11_device_ == nullptr || swapchain_format_ == 0)
@@ -1160,8 +1417,7 @@ public:
             }
             p.failure_logged = false;
         }
-        d3d11_context_->UpdateSubresource(p.texture, 0, nullptr, bgra,
-                                          width * 4, 0);
+        UploadImage(p.texture, bgra, width, height, p.upload);
         p.pose = ToXrPose(pose_m);
         p.width_m = width_m;
         p.visible = true;
@@ -1323,10 +1579,7 @@ public:
     }
 
     void ReleasePad() {
-        if (pad_swapchain_ != XR_NULL_HANDLE) {
-            xrDestroySwapchain(pad_swapchain_);
-            pad_swapchain_ = XR_NULL_HANDLE;
-        }
+        DestroySwapchain(pad_swapchain_);
         pad_swapchain_image_count_ = 0;
         memset(pad_swapchain_image_, 0, sizeof(pad_swapchain_image_));
         if (pad_texture_ != nullptr) {
@@ -1337,10 +1590,7 @@ public:
     }
 
     void ReleaseRays() {
-        if (ray_swapchain_ != XR_NULL_HANDLE) {
-            xrDestroySwapchain(ray_swapchain_);
-            ray_swapchain_ = XR_NULL_HANDLE;
-        }
+        DestroySwapchain(ray_swapchain_);
         ray_swapchain_image_count_ = 0;
         memset(ray_swapchain_image_, 0, sizeof(ray_swapchain_image_));
         if (ray_texture_ != nullptr) {
@@ -1359,10 +1609,7 @@ public:
             ReleaseRays();
         Panel& p = panels_[slot];
         const bool had = p.swapchain != XR_NULL_HANDLE || p.texture != nullptr;
-        if (p.swapchain != XR_NULL_HANDLE) {
-            xrDestroySwapchain(p.swapchain);
-            p.swapchain = XR_NULL_HANDLE;
-        }
+        DestroySwapchain(p.swapchain);
         p.swapchain_image_count = 0;
         memset(p.swapchain_image, 0, sizeof(p.swapchain_image));
         if (p.texture != nullptr) {
@@ -1424,6 +1671,7 @@ public:
     }
 
     const char* StatusLine() const override { return status_; }
+
 
 private:
     // ---- OpenXR actions (controller input) ---------------------------------
@@ -1877,6 +2125,7 @@ private:
                     // The full grip pose, game convention, at the head
                     // pose's predicted display time.
                     if (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) {
+                        Wave(h, predicted_display_time_, loc.pose);
                         hand_pose_[h] = FromXrPose(loc.pose, config.world_scale);
                         hand_pose_valid_[h] = true;
                     }
@@ -1926,9 +2175,14 @@ private:
                     if (XR_SUCCEEDED(xrBeginSession(session_, &begin))) {
                         session_running_ = true;
                         SetStatus("OpenXR session running");
+                        StartFrameThread();
                     }
                 } else if (changed.state == XR_SESSION_STATE_STOPPING &&
                            session_running_) {
+                    // The frame loop must be over before the session ends.
+                    StopFrameThread();
+                    if (thread_mode_ && thread_left_.load())
+                        LeaveThreadMode("its thread is stuck");
                     xrEndSession(session_);
                     session_running_ = false;
                     frame_open_ = false;
@@ -1953,10 +2207,35 @@ private:
         }
     }
 
+    // An image drawn on the CPU, for the frame thread to write into its
+    // swapchain; `version` counts its changes.
+    struct Upload {
+        std::shared_ptr<const std::vector<uint32_t>> pixels;
+        uint32_t version = 0;
+    };
+
+    // Bring a CPU-drawn image into its texture; with the frame thread, which
+    // has the runtime's context, leave it the pixels instead.
+    void UploadImage(ID3D11Texture2D* texture, const void* bgra, UINT width,
+                     UINT height, Upload& upload) {
+        if (thread_mode_) {
+            const uint32_t* px = static_cast<const uint32_t*>(bgra);
+            upload.pixels = std::make_shared<const std::vector<uint32_t>>(
+                px, px + (size_t)width * height);
+            upload.version++;
+            return;
+        }
+        d3d11_context_->UpdateSubresource(texture, 0, nullptr, bgra, width * 4, 0);
+    }
+
     // Acquire/copy/release one image of a quad-layer swapchain. False when
-    // the image could not be filled this frame.
+    // the image could not be filled this frame. With the frame thread the
+    // copy is left to it (AddSource); `upload` = the pixels of a CPU-drawn
+    // image.
     bool CopyIntoSwapchain(XrSwapchain sc, ID3D11Texture2D* const images[8],
-                           ID3D11Texture2D* src) {
+                           ID3D11Texture2D* src, const Upload* upload = nullptr) {
+        if (thread_ != nullptr)
+            return AddSource(sc, images, src, upload);
         uint32_t index = 0;
         XrSwapchainImageAcquireInfo acquire = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
         XrSwapchainImageWaitInfo wait = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
@@ -2057,8 +2336,7 @@ private:
             px[0] = px[1] = px[2] = (uint8_t)(gray * 255.0f + 0.5f);
             px[3] = (uint8_t)(alpha * 255.0f + 0.5f);
         }
-        d3d11_context_->UpdateSubresource(tune_texture_, 0, nullptr, bits,
-                                          kTuneWidth * 4, 0);
+        UploadImage(tune_texture_, bits, kTuneWidth, kTuneHeight, tune_upload_);
         SelectObject(dc, old_bmp);
         DeleteObject(value_font);
         DeleteObject(title_font);
@@ -2136,8 +2414,7 @@ private:
             px[0] = px[1] = px[2] = (uint8_t)(gray * 255.0f + 0.5f);
             px[3] = (uint8_t)(alpha * 255.0f + 0.5f);
         }
-        d3d11_context_->UpdateSubresource(tele_texture_, 0, nullptr, bits,
-                                          kTeleWidth * 4, 0);
+        UploadImage(tele_texture_, bits, kTeleWidth, kTeleHeight, tele_upload_);
         SelectObject(dc, old_bmp);
         DeleteObject(item_font);
         DeleteObject(title_font);
@@ -2309,7 +2586,1427 @@ private:
         return false;
     }
 
-    bool CreateDeviceOnLuid(LUID luid) {
+    // ---- Smooth camera: the frame thread -----------------------------------
+
+    // A texture of ours on both D3D11 devices: written through own_context_,
+    // read through the runtime's.
+    struct SharedTexture {
+        ID3D11Texture2D* own = nullptr;
+        ID3D11Texture2D* runtime = nullptr;
+        ID3D11ShaderResourceView* view = nullptr;  // of `runtime`
+    };
+
+    // The images of one update: its pictures, stacked (0, the update's own,
+    // at the top, then the ones between the last update and this in the order
+    // of time), and what the game drew into the HUD and menu textures.
+    //
+    // A bank may be written again only when no copy out of it is still
+    // waiting. The runtime's context can run tens of milliseconds late (the
+    // compositor makes it wait for swapchain images), so that is proven by
+    // `read_done`, a query queued behind every copy out of the bank, not
+    // assumed from the time passed. Three banks keep the game from ever
+    // waiting for it: the newest update, the one before it (whose last
+    // picture may still be due) and one to write, whose last copy was queued
+    // more than an update ago.
+    struct Bank {
+        SharedTexture pictures, hud, menu;
+        ID3D11Query* filled = nullptr;     // on own_context_
+        ID3D11Query* read_done = nullptr;  // on the runtime's
+        bool filling = false;  // game thread: `filled` was not seen done in time
+    };
+    static constexpr int kBanks = 3;
+
+    // Where the HUD lock puts the HUD: `distance` from the head, `drop` below
+    // the horizon, facing the head. Yaw about +y (the quad's local -z is its
+    // forward), then pitch about the quad's own x by -drop so its face points
+    // back at the eye: q = yaw * pitch.
+    struct HudPlace {
+        float distance = 0.0f, drop = 0.0f;
+        XrPosef At(const XrVector3f& head, float yaw) const {
+            const float ys = sinf(0.5f * yaw), yc = cosf(0.5f * yaw);
+            const float ps = -sinf(0.5f * drop), pc = cosf(0.5f * drop);
+            const float ahead = distance * cosf(drop);
+            return {{yc * ps, ys * pc, -ys * ps, yc * pc},
+                    {head.x - sinf(yaw) * ahead, head.y - distance * sinf(drop),
+                     head.z - cosf(yaw) * ahead}};
+        }
+    };
+
+    // Where one quad's image comes from: a texture on the runtime's device,
+    // or pixels. The frame thread brings it into the swapchain when `version`
+    // is not the one already there.
+    struct LayerSource {
+        XrSwapchain swapchain = XR_NULL_HANDLE;
+        ID3D11Texture2D* const* images = nullptr;
+        ID3D11Texture2D* texture = nullptr;
+        ID3D11ShaderResourceView* view = nullptr;  // of `texture`, if banked
+        std::shared_ptr<const std::vector<uint32_t>> pixels;
+        UINT width = 0;  // of the pixels
+        uint32_t version = 0;
+        bool banked = false;  // the texture is in the update's bank
+    };
+
+    // The layers of one update, bottom to top. `world` = the index of the
+    // projection layer, which the thread builds itself (-1 = none); the
+    // others are ready-made quads.
+    struct LayerSet {
+        uint32_t count = 0;
+        int world = -1;
+        XrCompositionLayerFlags world_flags = 0;
+        XrCompositionLayerQuad quad[kMaxSubmitLayers] = {};
+        int hud = -1;  // the quad the HUD lock places (-1 = none)
+        HudPlace hud_place;
+        uint32_t source_count = 0;
+        LayerSource source[kMaxSubmitLayers];
+    };
+
+    // One game update as published for the frame thread; updates_[i] is in
+    // banks_[i].
+    struct Update {
+        bool valid = false;
+        uint32_t id = 0;  // 1, 2, ... in the order published
+        // The refreshes it covers and its pictures' part of them, in the
+        // order of time (a picture's step); see StepOf.
+        smoothplan::Plan plan;
+        int count = 1;
+        // Drawn from the plan, each picture placed for its moment. Else a
+        // single one that stands for the whole update: a menu, a jump of the
+        // camera.
+        bool placed = false;
+        // Per picture and eye, the pose and FOV it was drawn from; not posed
+        // = drawn before the runtime had given any.
+        XrView view[kMaxPictures][2] = {};
+        bool posed = false;
+        // The moment each picture has the hands at (LocatePictureHands); 0 =
+        // the update's own.
+        XrTime hand_time[kMaxPictures] = {};
+        // The head per picture, and the HUD lock's direction: where it was an
+        // update ago and how far it turned since.
+        XrVector3f head[kMaxPictures] = {};
+        bool hud_locked = false;
+        float hud_yaw = 0.0f, hud_turn = 0.0f;
+        LayerSet layers;
+        double published = 0.0;  // NowSeconds
+    };
+
+    // What one refresh shows, copied out of the updates under share_, so the
+    // rest of the refresh needs no lock the game thread takes in play.
+    struct Choice {
+        int64_t number = 0;  // unique to this picture
+        int bank = 0;        // the bank the picture is in
+        int picture = 0;
+        uint32_t update = 0;
+        double fraction = 1.0;
+        XrView view[2] = {};
+        bool posed = false;
+        XrTime hand_time = 0;
+        XrVector3f head = {};
+        bool hud_known = false;  // PlaceHud: hud_yaw is that of this or an earlier refresh
+        float hud_yaw = 0.0f;
+        int layer_bank = 0;  // the newest update's, whose layers go with it
+        LayerSet layers;
+        bool hold = false;  // past its time: the next update is late
+        double published = 0.0;
+    };
+
+    // A swapchain's image between acquire and release, while the frame thread
+    // runs. An image may only be released once a wait on it has succeeded, so
+    // after a timeout it stays acquired and is waited for again next time.
+    struct SwapchainImage {
+        XrSwapchain swapchain = XR_NULL_HANDLE;
+        uint32_t index = 0;
+        bool acquired = false;
+        bool ready = false;     // its wait succeeded
+        bool filled = false;    // an image has been released before
+        uint32_t version = 0;   // LayerSource::version of that image
+        // For PaintQuads: an eye's images to draw on; a quad's own picture, if
+        // it is not in a bank.
+        ID3D11RenderTargetView* target[8] = {};
+        ID3D11Texture2D* paint = nullptr;
+        ID3D11ShaderResourceView* paint_view = nullptr;
+        uint32_t paint_version = 0;
+    };
+
+    // The game thread's hold on lock_. The frame thread has that lock for
+    // most of a refresh; lock_wanted_ makes it stand back between two.
+    class GameLock {
+    public:
+        explicit GameLock(OpenXRBackend& b) : b_(b) {
+            Stopwatch watch;
+            b_.lock_wanted_++;
+            EnterCriticalSection(&b_.lock_);
+            b_.lock_wanted_--;
+            watch.Lap(b_.lock_wait_);
+        }
+        ~GameLock() { LeaveCriticalSection(&b_.lock_); }
+        GameLock(const GameLock&) = delete;
+        GameLock& operator=(const GameLock&) = delete;
+
+    private:
+        OpenXRBackend& b_;
+    };
+
+    // The game thread's hold on share_.
+    class GameShare {
+    public:
+        explicit GameShare(OpenXRBackend& b) : b_(b) {
+            Stopwatch watch;
+            EnterCriticalSection(&b_.share_);
+            watch.Lap(b_.share_wait_);
+        }
+        ~GameShare() { LeaveCriticalSection(&b_.share_); }
+        GameShare(const GameShare&) = delete;
+        GameShare& operator=(const GameShare&) = delete;
+
+    private:
+        OpenXRBackend& b_;
+    };
+
+    // The longest wait for one swapchain image; the one before stays up.
+    static constexpr XrDuration kImageWaitNs = 10000000;
+    // A bank's copies normally take about a millisecond. Past the first time
+    // they count as slow; the second, as long as the wait for the game's own
+    // drawing, is the longest the game is held back.
+    static constexpr double kCopySlowSeconds = 0.010;
+    static constexpr double kCopyWaitSeconds = 0.050;
+
+    // The device the game's shared targets are opened on. With the frame
+    // thread it is one of our own that only the game thread uses: the
+    // runtime's context belongs to the frame thread and may be held up on the
+    // graphics card, while the game draws over its targets again as soon as
+    // SubmitFrame returns.
+    ID3D11Device* SourceDevice() const {
+        return thread_mode_ ? own_device_ : d3d11_device_;
+    }
+
+    // ---- game thread: rare calls, under lock_ ----
+
+    // Destroy a swapchain and take it out of everything the frame thread
+    // builds its frames from.
+    void DestroySwapchain(XrSwapchain& sc) {
+        if (sc == XR_NULL_HANDLE)
+            return;
+        GameLock lock(*this);
+        if (sc == swapchain_[0] || sc == swapchain_[1])
+            filled_number_ = -1;
+        {
+            ScopedLock share(&share_);
+            for (Update& u : updates_)
+                RemoveLayers(u.layers, sc);
+        }
+        for (SwapchainImage& s : images_)
+            if (s.swapchain == sc) {
+                for (ID3D11RenderTargetView* target : s.target)
+                    if (target != nullptr)
+                        target->Release();
+                if (s.paint_view != nullptr)
+                    s.paint_view->Release();
+                if (s.paint != nullptr)
+                    s.paint->Release();
+                s = SwapchainImage();
+            }
+        xrDestroySwapchain(sc);
+        sc = XR_NULL_HANDLE;
+    }
+
+    static void RemoveLayers(LayerSet& set, XrSwapchain sc) {
+        uint32_t kept = 0;
+        int world = -1, hud = -1;
+        for (uint32_t i = 0; i < set.count; i++) {
+            if ((int)i == set.world) {
+                world = (int)kept++;
+            } else if (set.quad[i].subImage.swapchain != sc) {
+                if ((int)i == set.hud)
+                    hud = (int)kept;
+                set.quad[kept++] = set.quad[i];
+            }
+        }
+        set.world = world;
+        set.hud = hud;
+        set.count = kept;
+        kept = 0;
+        for (uint32_t i = 0; i < set.source_count; i++)
+            if (set.source[i].swapchain != sc)
+                set.source[kept++] = set.source[i];
+        for (uint32_t i = kept; i < set.source_count; i++)
+            set.source[i] = LayerSource();
+        set.source_count = kept;
+    }
+
+    bool CreateShared(const D3D11_TEXTURE2D_DESC& desc, SharedTexture& out) {
+        IDXGIResource* resource = nullptr;
+        HANDLE handle = nullptr;
+        if (FAILED(own_device_->CreateTexture2D(&desc, nullptr, &out.own)) ||
+            FAILED(out.own->QueryInterface(__uuidof(IDXGIResource),
+                                           (void**)&resource))) {
+            ReleaseShared(out);
+            return false;
+        }
+        const bool shared = SUCCEEDED(resource->GetSharedHandle(&handle)) &&
+                            SUCCEEDED(d3d11_device_->OpenSharedResource(
+                                handle, __uuidof(ID3D11Texture2D),
+                                (void**)&out.runtime));
+        resource->Release();
+        if (!shared)
+            ReleaseShared(out);
+        else if (FAILED(d3d11_device_->CreateShaderResourceView(out.runtime, nullptr,
+                                                                &out.view)))
+            out.view = nullptr;  // only PaintQuads needs it
+        return shared;
+    }
+
+    static void ReleaseShared(SharedTexture& t) {
+        if (t.view != nullptr)
+            t.view->Release();
+        if (t.runtime != nullptr)
+            t.runtime->Release();
+        if (t.own != nullptr)
+            t.own->Release();
+        t = SharedTexture();
+    }
+
+    static D3D11_TEXTURE2D_DESC SharedDesc(ID3D11Texture2D* like) {
+        D3D11_TEXTURE2D_DESC desc = {};
+        like->GetDesc(&desc);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.SampleDesc = {1, 0};
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        desc.CPUAccessFlags = 0;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+        return desc;
+    }
+
+    // The banks for `pictures` stacked pictures; the HUD's and menu's
+    // textures join them when they are attached.
+    bool CreateBanks(int pictures) {
+        GameLock lock(*this);
+        D3D11_TEXTURE2D_DESC desc = SharedDesc(wide_texture_);
+        if (pictures > kMaxPictures)
+            pictures = kMaxPictures;
+        while (pictures > 1 && desc.Height < eye_height_ * (UINT)pictures)
+            pictures--;
+        if (pictures < 1)
+            pictures = 1;
+        desc.Width = eye_width_ * 2;
+        desc.Format = (DXGI_FORMAT)swapchain_format_;  // for PaintQuads to read
+        // Where the card has no room for all of them, fewer are planned.
+        const int asked = pictures;
+        for (;; pictures--) {
+            desc.Height = eye_height_ * (UINT)pictures;
+            if (CreateBanksOf(desc))
+                break;
+            ReleaseBanks();
+            if (pictures == 1)
+                return false;
+        }
+        if (pictures < asked)
+            diag::Log("openxr: smooth camera: the card has room for %d pictures "
+                      "per update, not %d", pictures, asked);
+        pictures_ = pictures;
+        diag::Log("openxr: smooth camera: %d banks of %ux%u for %d pictures per "
+                  "update",
+                  kBanks, desc.Width, desc.Height, pictures);
+        return true;
+    }
+
+    bool CreateBanksOf(const D3D11_TEXTURE2D_DESC& desc) {
+        const D3D11_QUERY_DESC event = {D3D11_QUERY_EVENT, 0};
+        for (Bank& bank : banks_)
+            if (!CreateShared(desc, bank.pictures) ||
+                FAILED(own_device_->CreateQuery(&event, &bank.filled)) ||
+                FAILED(d3d11_device_->CreateQuery(&event, &bank.read_done)))
+                return false;
+        return true;
+    }
+
+    // The banks' copies of the HUD or menu texture.
+    bool CreateStages(SharedTexture Bank::*stage, ID3D11Texture2D* like) {
+        if (!thread_mode_)
+            return true;
+        D3D11_TEXTURE2D_DESC desc = SharedDesc(like);
+        desc.Format = (DXGI_FORMAT)swapchain_format_;  // for PaintQuads to read
+        for (Bank& bank : banks_)
+            if (!CreateShared(desc, bank.*stage))
+                return false;
+        return true;
+    }
+
+    // Only after the swapchain they feed is destroyed: that takes them out of
+    // the published updates.
+    void ReleaseStages(SharedTexture Bank::*stage) {
+        for (Bank& bank : banks_)
+            ReleaseShared(bank.*stage);
+    }
+
+    void ReleaseBanks() {
+        GameLock lock(*this);
+        {
+            ScopedLock share(&share_);
+            DropUpdates();
+            reading_ = 0;
+        }
+        queued_ = 0;
+        for (Bank& bank : banks_) {
+            ReleaseShared(bank.pictures);
+            if (bank.filled != nullptr)
+                bank.filled->Release();
+            if (bank.read_done != nullptr)
+                bank.read_done->Release();
+            bank.filled = bank.read_done = nullptr;
+            bank.filling = false;
+        }
+        pictures_ = 1;
+        between_valid_ = false;
+    }
+
+    // share_ held: forget what was published.
+    void DropUpdates() {
+        for (Update& u : updates_) {
+            u.valid = false;
+            u.layers = LayerSet();
+        }
+    }
+
+    // The frame thread cannot be had: the game thread runs the frame loop,
+    // one picture per update, with the shared targets on the runtime's device.
+    void LeaveThreadMode(const char* why) {
+        diag::Log("openxr: smooth camera off: %s - the game thread runs the frame "
+                  "loop, one picture per update", why);
+        StopFrameThread();
+        thread_mode_ = false;
+        ReleaseBanks();
+        struct {
+            ID3D11Texture2D** texture;
+            HANDLE handle;
+        } const targets[] = {{&wide_texture_, wide_handle_},
+                             {&hud_texture_, hud_handle_},
+                             {&menu_texture_, menu_handle_}};
+        for (const auto& t : targets) {
+            if (*t.texture == nullptr)
+                continue;
+            (*t.texture)->Release();
+            *t.texture = nullptr;
+            if (FAILED(d3d11_device_->OpenSharedResource(
+                    t.handle, __uuidof(ID3D11Texture2D), (void**)t.texture)))
+                *t.texture = nullptr;
+        }
+    }
+
+    // ---- game thread: every update, never under lock_ ----
+
+    // Most pictures one update may have ([vr] smooth_camera).
+    static int PictureLimit() {
+        static_assert(kMaxPictures == smoothplan::MAX_PICTURES, "one limit");
+        return config.smooth_camera <= 1 ? kMaxPictures : config.smooth_camera;
+    }
+
+    // Whether the next update can have pictures between.
+    bool Between() const {
+        return thread_ != nullptr && plan_.valid && between_valid_;
+    }
+
+    // A picture's place in the order of time: 1, 2, ..., then 0.
+    int StepOf(int picture) const {
+        return picture == 0 ? plan_.count - 1 : picture - 1;
+    }
+
+    // Whether what is handed over was drawn from the plan. Not when another
+    // number was drawn (one, for all the refreshes), nor when nobody asked
+    // where a picture stands (a menu, a jump, a repeated Present). The
+    // update's own picture is there in any case, and is then the only one
+    // shown.
+    bool DrawnFromPlan() const {
+        return Between() && plan_asked_ && picture_count_ == plan_.count;
+    }
+
+    // Take a bank for the next update and queue the copy of its stacked
+    // pictures. False when no bank is free; the last update stays up then.
+    bool BeginUpdate(int pictures) {
+        filling_bank_ = -1;
+        source_count_ = 0;
+        bool filled[kBanks];
+        for (int i = 0; i < kBanks; i++) {
+            Bank& bank = banks_[i];
+            if (bank.filling &&
+                own_context_->GetData(bank.filled, nullptr, 0, 0) == S_OK)
+                bank.filling = false;
+            filled[i] = bank.pictures.own != nullptr && !bank.filling;
+        }
+        {
+            GameShare share(*this);
+            int withdraw = -1;
+            for (int i = 0; i < kBanks; i++) {
+                if (!filled[i] || (reading_ & (1u << i)) != 0 ||
+                    (i == newest_ && updates_[i].valid))
+                    continue;
+                // An update is needed until a newer one's first refresh.
+                // Without another free bank the oldest goes: its last picture
+                // is most likely up already and stays up.
+                if (updates_[i].valid && !Superseded(updates_[i], grid_.index + 1)) {
+                    if (withdraw < 0 || updates_[i].id < updates_[withdraw].id)
+                        withdraw = i;
+                } else {
+                    filling_bank_ = i;
+                }
+            }
+            if (filling_bank_ < 0)
+                filling_bank_ = withdraw;
+            if (filling_bank_ < 0) {
+                game_stats_.no_bank++;
+                return false;
+            }
+            updates_[filling_bank_].valid = false;
+        }
+        copy_watch_ = Stopwatch();
+        const D3D11_BOX box = {0, 0, 0, eye_width_ * 2,
+                               eye_height_ * (UINT)pictures, 1};
+        own_context_->CopySubresourceRegion(banks_[filling_bank_].pictures.own, 0,
+                                            0, 0, 0, wide_texture_, 0, &box);
+        return true;
+    }
+
+    // CopyIntoSwapchain while the frame thread runs: note where the image
+    // comes from. The HUD and menu textures, which the game clears again, are
+    // copied into the update's bank.
+    bool AddSource(XrSwapchain sc, ID3D11Texture2D* const* images,
+                   ID3D11Texture2D* src, const Upload* upload) {
+        if (source_count_ >= kMaxSubmitLayers)
+            return false;
+        LayerSource s;
+        s.swapchain = sc;
+        s.images = images;
+        if (src == hud_texture_ || src == menu_texture_) {
+            Bank& bank = banks_[filling_bank_];
+            const SharedTexture& stage = src == hud_texture_ ? bank.hud : bank.menu;
+            if (stage.own == nullptr)
+                return false;
+            own_context_->CopyResource(stage.own, src);
+            s.texture = stage.runtime;
+            s.view = stage.view;
+            s.version = update_id_ + 1;
+            s.banked = true;
+        } else if (upload != nullptr) {
+            if (upload->pixels == nullptr)
+                return false;
+            D3D11_TEXTURE2D_DESC desc;
+            src->GetDesc(&desc);
+            s.pixels = upload->pixels;
+            s.width = desc.Width;
+            s.version = upload->version;
+        } else {
+            s.texture = src;  // written once, when it was created
+            s.version = 1;
+        }
+        sources_[source_count_++] = s;
+        return true;
+    }
+
+    // Wait until the graphics card has finished this update's copies: the
+    // game draws over the shared targets soon after, and nothing else orders
+    // its D3D9 device and ours. False when that is not proven in time; the
+    // update must not be shown then, and its bank stays out of use until it is.
+    bool FinishCopies() {
+        Bank& bank = banks_[filling_bank_];
+        own_context_->End(bank.filled);
+        own_context_->Flush();
+        const double start = NowSeconds();
+        for (;;) {
+            const HRESULT hr = own_context_->GetData(bank.filled, nullptr, 0,
+                                                     D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            const double waited = NowSeconds() - start;
+            if (hr != S_FALSE || waited > kCopyWaitSeconds) {
+                copy_watch_.Lap(copy_span_);
+                if (waited > kCopySlowSeconds)
+                    game_stats_.slow_copies++;
+                if (hr == S_OK)
+                    return true;
+                bank.filling = true;
+                game_stats_.unproven++;
+                return false;
+            }
+            Sleep(0);
+        }
+    }
+
+    // An update that no refresh shows: only its time counts.
+    bool PassUpdate() {
+        single_run_ = 0;
+        hud_yaw_was_valid_ = hud_anchor_valid_;
+        hud_yaw_was_ = HudYaw();
+        game_stats_.updates++;
+        game_stats_.passed++;
+        GameShare share(*this);
+        planner_.Published(grid_, NowSeconds(), 1);
+        plan_.valid = false;
+        return !XR_FAILED(end_result_);
+    }
+
+    // Publish the update whose images are in the bank, with the frame's
+    // layer list by value. Returns the frame thread's latest xrEndFrame
+    // result.
+    XrResult PublishUpdate(int pictures, bool placed,
+                           const XrCompositionLayerBaseHeader* const* layers,
+                           uint32_t layer_count) {
+        single_run_ = placed ? 0 : single_run_ + 1;
+        game_stats_.updates++;
+        game_stats_.planned += (uint32_t)plan_.count;
+        if (!placed)
+            game_stats_.singles++;
+        GameShare share(*this);
+        const double now = NowSeconds();
+        if (plan_.valid)
+            planner_.Published(grid_, now, pictures);
+        Update& u = updates_[filling_bank_];
+        u.id = ++update_id_;
+        u.plan = plan_;
+        u.count = pictures;
+        u.placed = placed;
+        if (!plan_.valid)  // no times from the runtime yet: from now on
+            u.plan.begin = u.plan.end = grid_.index + 1;
+        const bool hands_placed = placed && (picture_hand_valid_[0] || picture_hand_valid_[1]);
+        plan_.valid = false;  // used; the next WaitPoses makes another
+        for (int eye = 0; eye < 2; eye++) {
+            u.view[0][eye] = render_view_[eye];
+            for (int k = 1; k < pictures; k++)
+                u.view[k][eye] = between_view_[k][eye];
+        }
+        for (int k = 0; k < kMaxPictures; k++)
+            u.hand_time[k] = hands_placed && k < pictures ? picture_hand_time_[k] : 0;
+        u.posed = render_views_valid_;
+        u.head[0] = head_xr_pose_.position;
+        for (int k = 1; k < pictures; k++)
+            u.head[k] = between_head_at_[k];
+        // A big turn at once is a jump (a recenter, a snap turn): the HUD
+        // does not glide through it.
+        const float yaw = HudYaw();
+        float turn = yaw - hud_yaw_was_;
+        turn -= 6.28318531f * floorf(turn / 6.28318531f + 0.5f);
+        if (!hud_yaw_was_valid_ || fabsf(turn) > kHudJump)
+            turn = 0.0f;
+        u.hud_locked = hud_anchor_valid_;
+        u.hud_turn = turn;
+        u.hud_yaw = yaw - turn;
+        hud_yaw_was_valid_ = hud_anchor_valid_;
+        hud_yaw_was_ = yaw;
+        LayerSet& set = u.layers;
+        set.count = layer_count;
+        set.world = -1;
+        set.hud = -1;
+        set.hud_place = hud_place_;
+        for (uint32_t i = 0; i < layer_count; i++) {
+            if (layers[i]->type == XR_TYPE_COMPOSITION_LAYER_PROJECTION) {
+                set.world = (int)i;
+                set.world_flags = layers[i]->layerFlags;
+            } else {
+                set.quad[i] = *(const XrCompositionLayerQuad*)layers[i];
+                if (hud_locked_ && set.quad[i].subImage.swapchain == hud_swapchain_)
+                    set.hud = (int)i;
+            }
+        }
+        for (uint32_t i = 0; i < kMaxSubmitLayers; i++)
+            set.source[i] = i < source_count_ ? sources_[i] : LayerSource();
+        set.source_count = source_count_;
+        u.published = now;
+        u.valid = true;
+        newest_ = filling_bank_;
+        return end_result_;
+    }
+
+    // Plan the next update and give the time the hands are located for: the
+    // game acts on them (swings, throws, aim), so they are predicted no
+    // further than without the frame thread, one refresh past the latest, and
+    // not to the time a picture is shown: a longer reach overshoots at every
+    // stop. False before the frame thread has had a time from the runtime.
+    static constexpr int kHandLead = 1;
+    bool PlanNextUpdate(XrTime& hands) {
+        smoothplan::RefreshGrid grid;
+        XrTime latest;
+        XrDuration period;
+        const double now = NowSeconds();
+        {
+            GameShare share(*this);
+            grid = grid_;
+            latest = refresh_time_;
+            period = refresh_period_;
+            // A frame thread without a new time for a while (its calls fail
+            // or do not return) must not stop the poses: the clock carries
+            // it on, here and in the plan.
+            const XrDuration age = (XrDuration)((now - refresh_seconds_) * 1.0e9);
+            if (period > 0 && age > 3 * period)
+                latest += age / period * period;
+        }
+        plan_ = smoothplan::Plan();
+        plan_asked_ = false;
+        if (grid.index < 0)
+            return false;
+        // Within what is attached: fewer pictures evenly rather than more
+        // with some shown twice.
+        const int limit = pictures_ < PictureLimit() ? pictures_ : PictureLimit();
+        divider_ = smoothplan::Divider(grid.period, limit);
+        int most = pictures_;
+        governor_.SetRate(grid.period, limit);
+        if (govern_ && governor_.Index() > 0) {
+            divider_ = governor_.Now().divider;
+            most = governor_.Now().most;
+        }
+        if (divider_ < divider_least_)
+            divider_ = divider_least_;
+        plan_ = planner_.Next(grid, divider_, most, now);
+        picture_period_ = divider_ * grid.period;
+        int lead = kHandLead;
+        hands = lead > 0 ? latest + lead * period
+                         : RefreshTime(plan_.shown[plan_.count - 1]);
+        return true;
+    }
+
+    // This update's work decides how many pictures the next ones get. One
+    // drawn as a single picture though more were planned (a menu, a jump)
+    // says nothing about them.
+    void FollowLoad(bool placed) {
+        const double work = update_work_;
+        update_work_ = 0.0;
+        if (!placed || !govern_ || !governor_.Note(work, plan_.count))
+            return;
+        if (governor_lines_ >= 200)
+            return;
+        governor_lines_++;
+        const smoothplan::Governor::Level& l = governor_.Now();
+        diag::Log("smooth camera: step %d of %d: a picture for every %d refreshes, at "
+                  "most %d per update (this update's work %.1f ms with %d; %.1f ms with "
+                  "one, %.0f%% more for each)",
+                  governor_.Index() + 1, governor_.Count(), l.divider, l.most,
+                  work * 1000.0, plan_.count, governor_.Base() * 1000.0,
+                  governor_.Share() * 100.0);
+    }
+
+    // The runtime's time for one of the grid's.
+    XrTime RefreshTime(double seconds) const {
+        return grid_base_ + (XrTime)(seconds * 1.0e9);
+    }
+
+    // WaitPoses while the frame thread runs: nothing here waits for the
+    // display. The update's own picture is located for the time it is shown,
+    // after the ones between. In menus (single pictures) that is the first of
+    // its refreshes; one single picture alone is a jump of the camera, and the
+    // next update has the full number again.
+    void PosesForNextUpdate() {
+        XrTime hands = 0;
+        const bool timed = PlanNextUpdate(hands);
+        if (timed)
+            predicted_display_time_ = hands;
+        SyncActions();  // locates the hands at predicted_display_time_
+        if (timed) {
+            predicted_display_time_ = RefreshTime(
+                plan_.shown[single_run_ >= 2 ? 0 : plan_.count - 1]);
+            LocatePoses();
+        }
+        LocateBetween();
+        LocatePictureHands(hands);
+    }
+
+    // The head for each picture between the last update and the next. One
+    // that cannot be located takes the own picture's pose. The eyes sit on
+    // the head as they do in the own picture.
+    void LocateBetween() {
+        between_valid_ = head_pose_valid_ && render_views_valid_ && eye_data_valid_;
+        for (int k = 1; k < plan_.count; k++) {
+            between_head_[k] = head_pose_;
+            between_head_at_[k] = head_xr_pose_.position;
+            for (int eye = 0; eye < 2; eye++)
+                between_view_[k][eye] = render_view_[eye];
+            if (!between_valid_ || !plan_.valid)
+                continue;
+            const XrSpaceLocationFlags need =
+                XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+                XR_SPACE_LOCATION_POSITION_VALID_BIT;
+            XrSpaceLocation head = {XR_TYPE_SPACE_LOCATION};
+            if (XR_FAILED(xrLocateSpace(view_space_, local_space_,
+                                        RefreshTime(plan_.shown[k - 1]), &head)) ||
+                (head.locationFlags & need) != need)
+                continue;
+            between_head_[k] = FromXrPose(head.pose, config.world_scale);
+            between_head_at_[k] = head.pose.position;
+            const D3DMATRIX head_m = FromXrPose(head.pose, 1.0f);
+            for (int eye = 0; eye < 2; eye++) {
+                D3DMATRIX eye_to_head_m = eye_to_head_[eye];
+                eye_to_head_m._41 = eye_offset_m_[eye][0];
+                eye_to_head_m._42 = eye_offset_m_[eye][1];
+                eye_to_head_m._43 = eye_offset_m_[eye][2];
+                between_view_[k][eye].pose =
+                    ToXrPose(Multiply(eye_to_head_m, head_m));
+            }
+        }
+    }
+
+    // The hands for each picture: where the controllers are a set time before
+    // it is shown. The time is the one the update's own hands (located for
+    // `own`) have against the last picture, less the reach asked for. It is
+    // followed slowly: `own` goes by whole refreshes and wavers against the plan.
+    void LocatePictureHands(XrTime own) {
+        picture_hand_valid_[0] = picture_hand_valid_[1] = false;
+        if (!Between() || !config.smooth_arms) {
+            hand_delay_known_ = false;
+            return;
+        }
+        const double delay =
+            plan_.shown[plan_.count - 1] - (double)(own - grid_base_) * 1.0e-9;
+        if (!hand_delay_known_ || fabs(delay - hand_delay_) > kHandDelayJump)
+            hand_delay_ = delay;
+        else
+            hand_delay_ += (delay - hand_delay_) / 32.0;
+        hand_delay_known_ = true;
+        // From an update's first picture to its last.
+        const double most = picture_period_ < smoothplan::GAME_UPDATE
+                                ? smoothplan::GAME_UPDATE - picture_period_ : 0.0;
+        const double back = hand_delay_ - config.smooth_arms_reach * most;
+        for (int k = 0; k < plan_.count; k++)
+            picture_hand_time_[k] = RefreshTime(plan_.shown[StepOf(k)] - back);
+        for (int h = 0; h < 2; h++) {
+            bool all = hand_pose_valid_[h] && grip_space_[h] != XR_NULL_HANDLE;
+            for (int k = 0; k < plan_.count && all; k++) {
+                const XrSpaceLocationFlags need =
+                    XR_SPACE_LOCATION_ORIENTATION_VALID_BIT | XR_SPACE_LOCATION_POSITION_VALID_BIT;
+                XrSpaceLocation at = {XR_TYPE_SPACE_LOCATION};
+                all = XR_SUCCEEDED(xrLocateSpace(grip_space_[h], local_space_,
+                                                 picture_hand_time_[k], &at)) &&
+                      (at.locationFlags & need) == need;
+                if (!all)
+                    break;
+                Wave(h, picture_hand_time_[k], at.pose);
+                picture_hand_[k][h] = FromXrPose(at.pose, config.world_scale);
+            }
+            picture_hand_valid_[h] = all;
+        }
+    }
+
+    static void Wave(int, XrTime, XrPosef&) {}
+
+    // Once the session is running.
+    void StartFrameThread() {
+        if (!thread_mode_ || thread_ != nullptr)
+            return;
+        {
+            ScopedLock share(&share_);
+            DropUpdates();
+            grid_ = smoothplan::RefreshGrid();
+            end_result_ = XR_SUCCESS;
+            thread_stats_ = Stats();
+            thread_times_ = ThreadTimes();
+        }
+        planner_ = smoothplan::Planner();
+        governor_ = smoothplan::Governor();
+        plan_ = smoothplan::Plan();
+        game_stats_ = Stats();
+        thread_stop_.store(false);
+        thread_ = CreateThread(nullptr, 0, &FrameThreadMain, this, 0, nullptr);
+        if (thread_ == nullptr) {
+            LeaveThreadMode("its thread could not start");
+            return;
+        }
+        SetThreadPriority(thread_, THREAD_PRIORITY_ABOVE_NORMAL);
+        diag::Log("openxr: frame thread started");
+    }
+
+    // Never with a lock held: the thread takes both to end its last frame. A
+    // thread stuck in xrWaitFrame is left behind rather than hanging the
+    // game, and touches nothing if it ever returns.
+    void StopFrameThread() {
+        if (thread_ == nullptr)
+            return;
+        thread_stop_.store(true);
+        const bool stopped = WaitForSingleObject(thread_, 2000) == WAIT_OBJECT_0;
+        if (!stopped)
+            thread_left_.store(true);
+        CloseHandle(thread_);
+        thread_ = nullptr;
+        diag::Log(stopped ? "openxr: frame thread stopped"
+                          : "openxr: the frame thread did not stop within 2 s - "
+                            "going on without it");
+        ScopedLock share(&share_);
+        DropUpdates();
+        grid_ = smoothplan::RefreshGrid();
+    }
+
+    // What the frame thread left to report: a failed call, when it is another
+    // one than the last reported.
+    void ReportFrameThread() {
+        XrResult error;
+        const char* call;
+        {
+            GameShare share(*this);
+            error = thread_error_;
+            call = thread_error_call_;
+        }
+        char name[XR_MAX_RESULT_STRING_SIZE] = "?";
+        if ((error != reported_error_ || call != reported_error_call_) &&
+            error_lines_ < 20) {
+            error_lines_++;
+            reported_error_ = error;
+            reported_error_call_ = call;
+            xrResultToString(instance_, error, name);
+            diag::Log("openxr: smooth camera: %s failed: %s (%d)", call, name,
+                      (int)error);
+        }
+    }
+
+    // ---- frame thread ----
+
+    // Remember a failed call for the game thread to report.
+    void NoteError(const char* call, XrResult xr) {
+        ScopedLock share(&share_);
+        thread_error_ = xr;
+        thread_error_call_ = call;
+        thread_stats_.errors++;
+    }
+
+    static DWORD WINAPI FrameThreadMain(LPVOID self) {
+        static_cast<OpenXRBackend*>(self)->FrameLoop();
+        return 0;
+    }
+
+    // A frame that was waited for is always begun and ended, the last one
+    // too: the runtime may block the next xrWaitFrame, by whoever makes it,
+    // until then.
+    void FrameLoop() {
+        bool stopping = false;
+        while (!stopping) {
+            XrFrameState state = {XR_TYPE_FRAME_STATE};
+            XrFrameWaitInfo wait = {XR_TYPE_FRAME_WAIT_INFO};
+            const XrResult waited = xrWaitFrame(session_, &wait, &state);
+            if (thread_left_.load())
+                return;
+            stopping = thread_stop_.load();
+            if (XR_FAILED(waited)) {
+                NoteError("xrWaitFrame", waited);
+                Sleep(5);
+                continue;
+            }
+            Refresh(state, stopping);
+        }
+    }
+
+    // One display refresh, from xrBeginFrame to xrEndFrame. Both may block
+    // for much of a refresh, so share_ is only taken between the calls.
+    void Refresh(const XrFrameState& state, bool stopping) {
+        Stopwatch whole, watch;
+        ThreadTimes times;
+        while (lock_wanted_.load() > 0)
+            Sleep(0);
+        ScopedLock lock(&lock_);
+        watch.Lap(times.lock);
+        {
+            ScopedLock share(&share_);
+            refresh_time_ = state.predictedDisplayTime;
+            refresh_period_ = state.predictedDisplayPeriod;
+            refresh_seconds_ = NowSeconds();
+            if (grid_.index < 0)
+                grid_base_ = refresh_time_;
+            missed_ = grid_.Note((double)(refresh_time_ - grid_base_) * 1.0e-9,
+                                 (double)refresh_period_ * 1.0e-9, refresh_seconds_);
+            thread_stats_.missed += (uint32_t)missed_;
+            thread_stats_.refreshes++;
+        }
+
+        XrFrameEndInfo end = {XR_TYPE_FRAME_END_INFO};
+        end.displayTime = state.predictedDisplayTime;
+        end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        XrFrameBeginInfo begin = {XR_TYPE_FRAME_BEGIN_INFO};
+        const XrResult begun = xrBeginFrame(session_, &begin);
+        watch.Lap(times.begin);
+        if (XR_FAILED(begun)) {
+            NoteError("xrBeginFrame", begun);
+            // Closes a frame the runtime still counts as open; an error that
+            // changes nothing when there is none.
+            xrEndFrame(session_, &end);
+            return;
+        }
+
+        XrCompositionLayerProjectionView proj_views[2];
+        XrCompositionLayerProjection world = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        const XrCompositionLayerBaseHeader* layers[kMaxSubmitLayers] = {};
+        FreeBanks();
+        if (!stopping && Choose(choice_)) {
+            const bool render = state.shouldRender != XR_FALSE;
+            painting_ = CanPaint(choice_);
+            if (painting_)
+                PlaceSpaces(choice_, state.predictedDisplayTime);
+            BringImages(choice_, render);
+            for (int eye = 0; eye < 2; eye++) {
+                proj_views[eye] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+                proj_views[eye].pose = filled_view_[eye].pose;
+                proj_views[eye].fov = filled_view_[eye].fov;
+                proj_views[eye].subImage.swapchain = swapchain_[eye];
+                proj_views[eye].subImage.imageRect = {
+                    {0, 0}, {(int32_t)eye_width_, (int32_t)eye_height_}};
+            }
+            const LayerSet& set = choice_.layers;
+            world.layerFlags = painting_ ? 0 : set.world_flags;
+            world.space = local_space_;
+            world.viewCount = 2;
+            world.views = proj_views;
+            for (uint32_t i = 0; render && i < set.count; i++) {
+                if ((int)i == set.world) {
+                    if (filled_number_ >= 0)
+                        layers[end.layerCount++] =
+                            (const XrCompositionLayerBaseHeader*)&world;
+                    continue;
+                }
+                if (painting_)
+                    continue;
+                const SwapchainImage* image = FindImage(set.quad[i].subImage.swapchain);
+                if (image != nullptr && image->filled)
+                    layers[end.layerCount++] =
+                        (const XrCompositionLayerBaseHeader*)&set.quad[i];
+            }
+        }
+        watch.Lap(times.copies);
+        end.layers = layers;
+        const XrResult ended = xrEndFrame(session_, &end);
+        watch.Lap(times.end);
+        whole.Lap(times.whole);
+        if (XR_FAILED(ended))
+            NoteError("xrEndFrame", ended);
+        FreeBanks();
+        ScopedLock share(&share_);
+        end_result_ = ended;
+        thread_times_.Add(times);
+    }
+
+    // The banks whose copies the runtime's context has finished may be
+    // written again.
+    void FreeBanks() {
+        uint32_t done = 0;
+        for (int i = 0; i < kBanks; i++)
+            if ((queued_ & (1u << i)) != 0 &&
+                d3d11_context_->GetData(banks_[i].read_done, nullptr, 0, 0) == S_OK)
+                done |= 1u << i;
+        if (done == 0)
+            return;
+        queued_ &= ~done;
+        ScopedLock share(&share_);
+        reading_ &= ~done;
+    }
+
+    // share_ held: whether a newer update's refreshes have begun by `refresh`.
+    bool Superseded(const Update& u, int64_t refresh) const {
+        for (const Update& other : updates_)
+            if (other.valid && other.id > u.id && other.plan.begin <= refresh)
+                return true;
+        return false;
+    }
+
+    // share_ held: put the newest HUD where it belongs at this refresh: around
+    // the head the picture was drawn from, and as far along its glide as the
+    // refresh is in its update's time. Its own pose is the newest update's, a
+    // step at a time. That update need not be the picture's: a picture kept
+    // for several refreshes can outlast its update's time.
+    void PlaceHud(Choice& c) {
+        const Update* at = nullptr;
+        for (const Update& u : updates_)
+            if (u.valid && u.hud_locked && (at == nullptr || u.id > at->id) &&
+                (u.placed ? u.plan.Way(grid_.index) > 0.0 : u.plan.begin <= grid_.index))
+                at = &u;
+        if (at != nullptr) {
+            c.hud_known = true;
+            c.hud_yaw = at->hud_yaw +
+                        at->hud_turn * (at->placed ? (float)at->plan.Way(grid_.index) : 1.0f);
+        }
+        if (c.hud_known)
+            c.layers.quad[c.layers.hud].pose = c.layers.hud_place.At(c.head, c.hud_yaw);
+    }
+
+    // Pick the picture made for this refresh and take a copy of all that is
+    // needed to show it. Its bank and the newest update's count as read from
+    // here on. False with nothing published.
+    //
+    // That is the newest update whose refreshes have begun; past its last one
+    // its last picture stays, since the next update is late. With none begun,
+    // what is up stays up. In menus, where nothing is placed for a moment,
+    // the newest is shown at once.
+    bool Choose(Choice& c) {
+        ScopedLock share(&share_);
+        const Update& u = updates_[newest_];
+        if (!u.valid)
+            return false;
+        c.bank = -1;
+        for (int i = 0; i < kBanks; i++)
+            if (updates_[i].valid && updates_[i].plan.begin <= grid_.index &&
+                !Superseded(updates_[i], grid_.index))
+                c.bank = i;
+        if (!u.placed && c.bank >= 0 && !updates_[c.bank].placed)
+            c.bank = newest_;
+        // One shown at once may be ahead of its refreshes: never back from it.
+        if (c.bank >= 0 && filled_number_ >= 0 && updates_[c.bank].id < filled_update_)
+            c.bank = -1;
+        c.layer_bank = newest_;
+        c.layers = u.layers;
+        c.published = u.published;
+        chosen_ = 1u << c.layer_bank;
+        if (c.bank < 0 && filled_number_ >= 0) {
+            c.number = filled_number_;
+            c.posed = true;
+            c.hold = false;
+        } else {
+            if (c.bank < 0)
+                c.bank = newest_;
+            const Update& from = updates_[c.bank];
+            int step = 0;
+            while (step + 1 < from.count && from.plan.start[step + 1] <= grid_.index)
+                step++;
+            c.picture = step == from.count - 1 ? 0 : step + 1;
+            c.number = (int64_t)from.id * kMaxPictures + step;
+            c.update = from.id;
+            c.fraction = from.placed ? from.plan.fraction[step] : 1.0;
+            c.view[0] = from.view[c.picture][0];
+            c.view[1] = from.view[c.picture][1];
+            c.posed = from.posed;
+            c.hand_time = from.hand_time[c.picture];
+            c.head = from.head[c.picture];
+            c.hold = from.placed && grid_.index > from.plan.end;
+            chosen_ |= 1u << c.bank;
+        }
+        reading_ |= chosen_;
+        if (smooth_hud_.load() && c.posed && c.layers.hud >= 0)
+            PlaceHud(c);
+        return true;
+    }
+
+    // Bring the picture and the quads' images into their swapchains where
+    // they are not there already, and mark the banks read from.
+    void BringImages(const Choice& c, bool render) {
+        uint32_t used = 0;
+        bool up = true;  // the picture is there, or not wanted now
+        if (render) {
+            // Drawn on, a picture is made anew for each refresh: the HUD may
+            // have changed over the same one.
+            if (c.posed && c.bank >= 0 && (painting_ || c.number != filled_number_)) {
+                up = CopyPicture(c);
+                if (up)
+                    used |= 1u << c.bank | (painting_ ? 1u << c.layer_bank : 0u);
+            }
+            for (uint32_t i = 0; !painting_ && i < c.layers.source_count; i++)
+                if (CopySource(c.layers.source[i]) && c.layers.source[i].banked)
+                    used |= 1u << c.layer_bank;
+        }
+        for (int i = 0; i < kBanks; i++)
+            if ((used & (1u << i)) != 0) {
+                d3d11_context_->End(banks_[i].read_done);
+                queued_ |= 1u << i;
+            }
+        if (used != 0)
+            d3d11_context_->Flush();  // or the queries wait for the next one
+        ScopedLock share(&share_);
+        // A bank nothing was copied from, now or in a copy still queued, is
+        // free at once.
+        for (int i = 0; i < kBanks; i++)
+            if ((chosen_ & (1u << i)) != 0 && (queued_ & (1u << i)) == 0)
+                reading_ &= ~(1u << i);
+        const bool hold = c.hold || !up;
+        if (hold)
+            thread_stats_.holds++;
+        if (filled_number_ >= 0 && filled_picture_ != 0)
+            thread_stats_.between++;
+    }
+
+    // The state of a swapchain's images, taken into the table when it is not
+    // there yet. Null when the table is full.
+    SwapchainImage* FindImage(XrSwapchain sc) {
+        SwapchainImage* free = nullptr;
+        for (SwapchainImage& s : images_) {
+            if (s.swapchain == sc)
+                return &s;
+            if (free == nullptr && s.swapchain == XR_NULL_HANDLE)
+                free = &s;
+        }
+        if (free != nullptr)
+            free->swapchain = sc;
+        return free;
+    }
+
+    // Acquire and wait for an image that may be written. False when it is not
+    // free yet.
+    bool ReadyImage(SwapchainImage& s) {
+        if (!s.acquired) {
+            XrSwapchainImageAcquireInfo acquire = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            const XrResult xr = xrAcquireSwapchainImage(s.swapchain, &acquire, &s.index);
+            if (XR_FAILED(xr)) {
+                NoteError("xrAcquireSwapchainImage", xr);
+                return false;
+            }
+            s.acquired = true;
+        }
+        if (!s.ready) {
+            XrSwapchainImageWaitInfo wait = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            wait.timeout = kImageWaitNs;
+            const XrResult xr = xrWaitSwapchainImage(s.swapchain, &wait);
+            if (xr == XR_TIMEOUT_EXPIRED) {  // a success code
+                ScopedLock share(&share_);
+                thread_stats_.image_timeouts++;
+            } else if (XR_FAILED(xr)) {
+                NoteError("xrWaitSwapchainImage", xr);
+            } else {
+                s.ready = true;
+            }
+        }
+        return s.ready;
+    }
+
+    // Hand a written image back to the runtime.
+    void ReleaseImage(SwapchainImage& s) {
+        XrSwapchainImageReleaseInfo release = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        const XrResult xr = xrReleaseSwapchainImage(s.swapchain, &release);
+        if (XR_FAILED(xr))
+            NoteError("xrReleaseSwapchainImage", xr);
+        s.acquired = s.ready = false;
+        s.filled = true;
+    }
+
+    // Bring a quad's image into its swapchain. True when a copy was queued;
+    // an image that is not free in time leaves the one before it up, and the
+    // next refresh tries again.
+    bool CopySource(const LayerSource& src) {
+        SwapchainImage* s = FindImage(src.swapchain);
+        if (s == nullptr || (s->filled && s->version == src.version) ||
+            !ReadyImage(*s))
+            return false;
+        if (src.pixels != nullptr)
+            d3d11_context_->UpdateSubresource(src.images[s->index], 0, nullptr,
+                                              src.pixels->data(), src.width * 4, 0);
+        else
+            d3d11_context_->CopyResource(src.images[s->index], src.texture);
+        ReleaseImage(*s);
+        s->version = src.version;
+        return true;
+    }
+
+    // ---- quads drawn into the eyes' pictures ----
+    //
+    // Handed over as layers at every refresh, SteamVR now and then shows all
+    // the quads as they were seconds before, for a single refresh: a menu or a
+    // keyboard closed long since, over a world that is right, although the
+    // images handed over are right each time. So the quads are drawn
+    // into the eyes' pictures, where the compositor would have put them, and
+    // the frame has the one layer. In play each refresh has its own picture,
+    // drawn from the head's place for its moment, so the HUD stays as still as
+    // a layer does. A menu is one picture for each update.
+    bool CanPaint(const Choice& c) {
+        return paint_quads_.load() && c.posed && c.layers.world >= 0 &&
+               (c.bank < 0 || banks_[c.bank].pictures.view != nullptr) &&
+               painter_.Prepare(d3d11_device_);
+    }
+
+    static XrVector3f Turned(const XrQuaternionf& q, const XrVector3f& v) {
+        const float tx = 2.0f * (q.y * v.z - q.z * v.y), ty = 2.0f * (q.z * v.x - q.x * v.z),
+                    tz = 2.0f * (q.x * v.y - q.y * v.x);
+        return {v.x + q.w * tx + q.y * tz - q.z * ty, v.y + q.w * ty + q.z * tx - q.x * tz,
+                v.z + q.w * tz + q.x * ty - q.y * tx};
+    }
+    static XrVector3f Placed(const XrPosef& pose, const XrVector3f& v) {
+        const XrVector3f t = Turned(pose.orientation, v);
+        return {t.x + pose.position.x, t.y + pose.position.y, t.z + pose.position.z};
+    }
+
+    // The head is where the picture was drawn from, between its two eyes; the
+    // grips are where the picture has the hands, or, without hands of its own,
+    // where the runtime expects them when this refresh is shown.
+    void PlaceSpaces(const Choice& c, XrTime time) {
+        const XrPosef &l = c.view[0].pose, &r = c.view[1].pose;
+        const float side = l.orientation.x * r.orientation.x + l.orientation.y * r.orientation.y +
+                                   l.orientation.z * r.orientation.z +
+                                   l.orientation.w * r.orientation.w < 0.0f ? -1.0f : 1.0f;
+        XrQuaternionf q = {l.orientation.x + side * r.orientation.x,
+                           l.orientation.y + side * r.orientation.y,
+                           l.orientation.z + side * r.orientation.z,
+                           l.orientation.w + side * r.orientation.w};
+        const float n = 1.0f / sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        paint_head_.orientation = {q.x * n, q.y * n, q.z * n, q.w * n};
+        paint_head_.position = {0.5f * (l.position.x + r.position.x),
+                                0.5f * (l.position.y + r.position.y),
+                                0.5f * (l.position.z + r.position.z)};
+        for (int h = 0; h < 2; h++) {
+            paint_grip_valid_[h] = false;
+            bool wanted = false;
+            for (uint32_t i = 0; i < c.layers.count; i++)
+                wanted = wanted || ((int)i != c.layers.world &&
+                                    c.layers.quad[i].space == grip_space_[h]);
+            if (!wanted || grip_space_[h] == XR_NULL_HANDLE)
+                continue;
+            const XrSpaceLocationFlags need = XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+                                              XR_SPACE_LOCATION_POSITION_VALID_BIT;
+            XrSpaceLocation at = {XR_TYPE_SPACE_LOCATION};
+            const XrTime when = c.hand_time != 0 ? c.hand_time : time;
+            if (XR_FAILED(xrLocateSpace(grip_space_[h], local_space_, when, &at)) ||
+                (at.locationFlags & need) != need)
+                continue;
+            Wave(h, when, at.pose);
+            paint_grip_[h] = at.pose;
+            paint_grip_valid_[h] = true;
+        }
+    }
+
+    // A quad's picture as something to draw from; its pixels go to the card
+    // when they changed.
+    ID3D11ShaderResourceView* PaintSource(const LayerSet& set, XrSwapchain sc) {
+        for (uint32_t i = 0; i < set.source_count; i++) {
+            const LayerSource& src = set.source[i];
+            if (src.swapchain != sc)
+                continue;
+            if (src.banked)
+                return src.view;
+            SwapchainImage* s = FindImage(sc);
+            if (s == nullptr)
+                return nullptr;
+            if (s->paint_view != nullptr && s->paint_version == src.version)
+                return s->paint_view;
+            if (src.pixels == nullptr) {
+                if (FAILED(d3d11_device_->CreateShaderResourceView(src.texture, nullptr,
+                                                                   &s->paint_view)))
+                    s->paint_view = nullptr;
+            } else {
+                if (s->paint == nullptr) {
+                    D3D11_TEXTURE2D_DESC desc = {};
+                    desc.Width = src.width;
+                    desc.Height = (UINT)(src.pixels->size() / src.width);
+                    desc.MipLevels = desc.ArraySize = 1;
+                    desc.Format = (DXGI_FORMAT)swapchain_format_;
+                    desc.SampleDesc.Count = 1;
+                    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                    if (FAILED(d3d11_device_->CreateTexture2D(&desc, nullptr, &s->paint)) ||
+                        FAILED(d3d11_device_->CreateShaderResourceView(s->paint, nullptr,
+                                                                       &s->paint_view)))
+                        return nullptr;
+                }
+                d3d11_context_->UpdateSubresource(s->paint, 0, nullptr, src.pixels->data(),
+                                                  src.width * 4, 0);
+            }
+            s->paint_version = src.version;
+            return s->paint_view;
+        }
+        return nullptr;
+    }
+
+    // An eye's half of a picture in its bank, over the whole target.
+    quadpaint::Painter::Quad WholeEye(int picture, int eye) const {
+        quadpaint::Painter::Quad q;
+        for (int k = 0; k < 4; k++) {
+            q.corner[k][0] = (k & 1) != 0 ? 1.0f : -1.0f;
+            q.corner[k][1] = (k & 2) != 0 ? -1.0f : 1.0f;
+            q.corner[k][2] = 0.5f;
+            q.corner[k][3] = 1.0f;
+        }
+        q.part[0] = 0.5f * (float)eye;
+        q.part[1] = (float)picture / (float)pictures_;
+        q.part[2] = 0.5f;
+        q.part[3] = 1.0f / (float)pictures_;
+        return q;
+    }
+
+    // Draw the choice's quads over the picture just copied into this image.
+    void PaintQuads(const Choice& c, int eye, SwapchainImage& image) {
+        ID3D11RenderTargetView*& target = image.target[image.index & 7];
+        if (target == nullptr) {
+            D3D11_RENDER_TARGET_VIEW_DESC desc = {};
+            desc.Format = (DXGI_FORMAT)swapchain_format_;
+            desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            if (FAILED(d3d11_device_->CreateRenderTargetView(swapchain_image_[eye][image.index],
+                                                             &desc, &target))) {
+                target = nullptr;
+                paint_quads_.store(false);  // as layers from the next refresh on
+                return;
+            }
+        }
+        const XrView& view = c.view[eye];
+        const XrQuaternionf& e = view.pose.orientation;
+        const XrQuaternionf back = {-e.x, -e.y, -e.z, e.w};
+        const float l = tanf(view.fov.angleLeft), r = tanf(view.fov.angleRight),
+                    u = tanf(view.fov.angleUp), d = tanf(view.fov.angleDown);
+        painter_.Begin(d3d11_context_, target, eye_width_, eye_height_);
+        if (c.layers.world_flags != 0) {
+            const float nothing[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            d3d11_context_->ClearRenderTargetView(target, nothing);
+        }
+        for (uint32_t i = 0; i < c.layers.count; i++) {
+            if ((int)i == c.layers.world) {
+                if (c.layers.world_flags != 0)
+                    painter_.Draw(d3d11_context_, banks_[c.bank].pictures.view,
+                                  WholeEye(c.picture, eye), quadpaint::Premultiplied);
+                continue;
+            }
+            const XrCompositionLayerQuad& quad = c.layers.quad[i];
+            const XrPosef* space = nullptr;  // null = LOCAL, as the views are
+            if (quad.space == view_space_)
+                space = &paint_head_;
+            for (int h = 0; h < 2; h++)
+                if (quad.space == grip_space_[h] && paint_grip_valid_[h])
+                    space = &paint_grip_[h];
+            if (space == nullptr && quad.space != local_space_)
+                continue;  // on a controller that is not tracked
+            ID3D11ShaderResourceView* source =
+                PaintSource(c.layers, quad.subImage.swapchain);
+            if (source == nullptr)
+                continue;
+            quadpaint::Painter::Quad on_eye;
+            for (int k = 0; k < 4; k++) {
+                const XrVector3f on = {((k & 1) != 0 ? 0.5f : -0.5f) * quad.size.width,
+                                       ((k & 2) != 0 ? -0.5f : 0.5f) * quad.size.height, 0.0f};
+                XrVector3f at = Placed(quad.pose, on);
+                if (space != nullptr)
+                    at = Placed(*space, at);
+                at = {at.x - view.pose.position.x, at.y - view.pose.position.y,
+                      at.z - view.pose.position.z};
+                const XrVector3f v = Turned(back, at);
+                const float w = -v.z;
+                on_eye.corner[k][0] = (2.0f * v.x - (r + l) * w) / (r - l);
+                on_eye.corner[k][1] = (2.0f * v.y - (u + d) * w) / (u - d);
+                on_eye.corner[k][2] = 0.5f * w;
+                on_eye.corner[k][3] = w;
+            }
+            painter_.Draw(d3d11_context_, source, on_eye,
+                          quad.layerFlags == 0 ? quadpaint::Opaque : quadpaint::Over);
+        }
+        painter_.End(d3d11_context_);
+    }
+
+
+    // Copy a picture out of its bank into the eye swapchains. Both images
+    // must be free before either is written, so the eyes never show two
+    // different pictures.
+    bool CopyPicture(const Choice& c) {
+        SwapchainImage* image[2];
+        for (int eye = 0; eye < 2; eye++) {
+            if (swapchain_[eye] == XR_NULL_HANDLE)
+                return false;
+            image[eye] = FindImage(swapchain_[eye]);
+            if (image[eye] == nullptr || !ReadyImage(*image[eye]))
+                return false;
+        }
+        for (int eye = 0; eye < 2; eye++) {
+            const D3D11_BOX box = {eye_width_ * (UINT)eye,
+                                   eye_height_ * (UINT)c.picture, 0,
+                                   eye_width_ * (UINT)(eye + 1),
+                                   eye_height_ * (UINT)(c.picture + 1), 1};
+            // In a menu the world lies over the backdrop and is drawn as well.
+            if (!painting_ || c.layers.world_flags == 0)
+                d3d11_context_->CopySubresourceRegion(
+                    swapchain_image_[eye][image[eye]->index], 0, 0, 0, 0,
+                    banks_[c.bank].pictures.runtime, 0, &box);
+            if (painting_)
+                PaintQuads(c, eye, *image[eye]);
+            filled_view_[eye] = c.view[eye];
+        }
+        for (int eye = 0; eye < 2; eye++)
+            ReleaseImage(*image[eye]);
+        filled_number_ = c.number;
+        filled_picture_ = c.picture;
+        filled_update_ = c.update;
+        filled_fraction_ = c.fraction;
+        return true;
+    }
+
+    bool CreateDeviceOnLuid(LUID luid, ID3D11Device*& device,
+                            ID3D11DeviceContext*& context) {
         IDXGIFactory1* factory = nullptr;
         if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&factory)))
             return false;
@@ -2330,8 +4027,8 @@ private:
                                             D3D_FEATURE_LEVEL_10_0};
         const HRESULT hr = D3D11CreateDevice(
             adapter, adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
-            nullptr, 0, levels, 2, D3D11_SDK_VERSION, &d3d11_device_, nullptr,
-            &d3d11_context_);
+            nullptr, 0, levels, 2, D3D11_SDK_VERSION, &device, nullptr,
+            &context);
         if (adapter)
             adapter->Release();
         return SUCCEEDED(hr);
@@ -2383,6 +4080,7 @@ private:
     // owned image pointers. Used for every swapchain.
     bool CreateOneSwapchain(UINT width, UINT height, XrSwapchain& swapchain,
                             ID3D11Texture2D* image_out[8], uint32_t& count_out) {
+        GameLock lock(*this);
         XrSwapchainCreateInfo info = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
         info.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT |
                           XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
@@ -2414,29 +4112,17 @@ private:
 
     void ReleaseSwapchains() {
         for (int eye = 0; eye < 2; eye++) {
-            if (swapchain_[eye] != XR_NULL_HANDLE) {
-                xrDestroySwapchain(swapchain_[eye]);
-                swapchain_[eye] = XR_NULL_HANDLE;
-            }
+            DestroySwapchain(swapchain_[eye]);
             swapchain_image_count_[eye] = 0;
             memset(swapchain_image_[eye], 0, sizeof(swapchain_image_[eye]));
         }
-        if (hud_swapchain_ != XR_NULL_HANDLE) {
-            xrDestroySwapchain(hud_swapchain_);
-            hud_swapchain_ = XR_NULL_HANDLE;
-        }
+        DestroySwapchain(hud_swapchain_);
         hud_swapchain_image_count_ = 0;
         memset(hud_swapchain_image_, 0, sizeof(hud_swapchain_image_));
-        if (menu_swapchain_ != XR_NULL_HANDLE) {
-            xrDestroySwapchain(menu_swapchain_);
-            menu_swapchain_ = XR_NULL_HANDLE;
-        }
+        DestroySwapchain(menu_swapchain_);
         menu_swapchain_image_count_ = 0;
         memset(menu_swapchain_image_, 0, sizeof(menu_swapchain_image_));
-        if (tune_swapchain_ != XR_NULL_HANDLE) {
-            xrDestroySwapchain(tune_swapchain_);
-            tune_swapchain_ = XR_NULL_HANDLE;
-        }
+        DestroySwapchain(tune_swapchain_);
         tune_swapchain_image_count_ = 0;
         memset(tune_swapchain_image_, 0, sizeof(tune_swapchain_image_));
         if (tune_texture_ != nullptr) {
@@ -2444,10 +4130,7 @@ private:
             tune_texture_ = nullptr;
         }
         tune_visible_until_ms_ = 0;
-        if (tele_swapchain_ != XR_NULL_HANDLE) {
-            xrDestroySwapchain(tele_swapchain_);
-            tele_swapchain_ = XR_NULL_HANDLE;
-        }
+        DestroySwapchain(tele_swapchain_);
         tele_swapchain_image_count_ = 0;
         memset(tele_swapchain_image_, 0, sizeof(tele_swapchain_image_));
         if (tele_texture_ != nullptr) {
@@ -2461,6 +4144,7 @@ private:
     }
 
     void ReleaseEyeTextures() {
+        ReleaseBanks();
         if (wide_texture_) {
             wide_texture_->Release();
             wide_texture_ = nullptr;
@@ -2468,10 +4152,8 @@ private:
     }
 
     void ReleaseHudTexture() {
-        if (hud_swapchain_ != XR_NULL_HANDLE) {
-            xrDestroySwapchain(hud_swapchain_);
-            hud_swapchain_ = XR_NULL_HANDLE;
-        }
+        DestroySwapchain(hud_swapchain_);
+        ReleaseStages(&Bank::hud);
         hud_swapchain_image_count_ = 0;
         memset(hud_swapchain_image_, 0, sizeof(hud_swapchain_image_));
         if (hud_texture_ != nullptr) {
@@ -2483,10 +4165,8 @@ private:
     }
 
     void ReleaseMenuTexture() {
-        if (menu_swapchain_ != XR_NULL_HANDLE) {
-            xrDestroySwapchain(menu_swapchain_);
-            menu_swapchain_ = XR_NULL_HANDLE;
-        }
+        DestroySwapchain(menu_swapchain_);
+        ReleaseStages(&Bank::menu);
         menu_swapchain_image_count_ = 0;
         memset(menu_swapchain_image_, 0, sizeof(menu_swapchain_image_));
         if (menu_texture_ != nullptr) {
@@ -2567,6 +4247,14 @@ private:
     // HUD quad faces along while Config::hud_lock is on.
     bool hud_anchor_valid_ = false;
     float hud_anchor_fx_ = 0.0f, hud_anchor_fz_ = -1.0f;
+    float HudYaw() const { return atan2f(-hud_anchor_fx_, -hud_anchor_fz_); }
+    // Whether the frame being submitted has its HUD placed by the lock, and
+    // where; the direction an update ago.
+    bool hud_locked_ = false;
+    HudPlace hud_place_;
+    static constexpr float kHudJump = 0.35f;  // radians in one update
+    bool hud_yaw_was_valid_ = false;
+    float hud_yaw_was_ = 0.0f;
 
     // Panel slots (ShowPanel): each a caller-rasterized image in its own
     // texture + quad swapchain, at `pose` while `visible`: in LOCAL space,
@@ -2582,6 +4270,7 @@ private:
         XrPosef pose = {{0.0f, 0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 0.0f}};
         float width_m = 0.8f;
         bool failure_logged = false;
+        Upload upload;
     };
     Panel panels_[kPanelSlots];
     // The keyboard's hand rays (SetPanelRay): two quads over one beam
@@ -2617,6 +4306,7 @@ private:
     ID3D11Texture2D* tune_swapchain_image_[8] = {};  // runtime-owned
     uint32_t tune_swapchain_image_count_ = 0;
     ULONGLONG tune_visible_until_ms_ = 0;
+    Upload tune_upload_, tele_upload_;
 
     XrView render_view_[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
     bool render_views_valid_ = false;
@@ -2673,15 +4363,135 @@ private:
     // drop layers past the bound.
     uint32_t runtime_max_layers_ = 0;
     bool layer_overflow_logged_ = false;
+
+    // ---- smooth camera ----
+    // Wanted for this session; the thread itself runs while the session does.
+    bool thread_mode_ = false;
+    HANDLE thread_ = nullptr;  // null = the game thread runs the frame loop
+    std::atomic<bool> thread_stop_{false};
+    std::atomic<bool> thread_left_{false};  // did not stop in time
+    std::atomic<bool> paint_quads_{true};   // SetQuadPainting
+    std::atomic<bool> smooth_hud_{true};    // SetHudSmoothing
+
+    struct Stats {
+        // Counted on the game thread.
+        uint32_t updates = 0, singles = 0, passed = 0, planned = 0;
+        uint32_t slow_copies = 0, no_bank = 0, unproven = 0;
+        // Counted on the frame thread.
+        uint32_t refreshes = 0, missed = 0, holds = 0, between = 0;
+        uint32_t image_timeouts = 0, errors = 0;
+    };
+    struct ThreadTimes {
+        Span lock, begin, copies, end, whole;
+        void Add(const ThreadTimes& t) {
+            lock.Add(t.lock);
+            begin.Add(t.begin);
+            copies.Add(t.copies);
+            end.Add(t.end);
+            whole.Add(t.whole);
+        }
+    };
+
+    // Game thread only: its own D3D11 device, the game's shared handles, what
+    // SetPictureCount asked for, the attached number of pictures,
+    // single-picture updates in a row, the poses the next update's in-between
+    // pictures (1 and up) are drawn from, and the update being put together.
+    ID3D11Device* own_device_ = nullptr;
+    ID3D11DeviceContext* own_context_ = nullptr;
+    HANDLE wide_handle_ = nullptr, hud_handle_ = nullptr, menu_handle_ = nullptr;
+    int picture_count_ = 1;
+    int pictures_ = 1;
+    int single_run_ = 0;
+    // The next update's plan, and whether the drawing side placed a camera by
+    // it.
+    smoothplan::Planner planner_;
+    smoothplan::Plan plan_;
+    bool plan_asked_ = false;
+    int divider_ = 1;        // refreshes to a picture
+    double picture_period_ = 0.0;  // the same in seconds
+    int divider_least_ = 0;  // SetPictureDivider
+    smoothplan::Governor governor_;
+    bool govern_ = true;        // SetPictureGovernor
+    double update_work_ = 0.0;  // NoteUpdateWork; 0 = not for this update
+    int governor_lines_ = 0;
+    Span work_span_;
+    D3DMATRIX between_head_[kMaxPictures] = {};
+    XrVector3f between_head_at_[kMaxPictures] = {};  // the same, in meters
+    XrView between_view_[kMaxPictures][2] = {};
+    bool between_valid_ = false;
+    // The hands per picture (LocatePictureHands), the moments they are at, and
+    // how long before its picture that is, with the last one at the moment of
+    // the update's own hands.
+    static constexpr double kHandDelayJump = 0.050;  // seconds
+    D3DMATRIX picture_hand_[kMaxPictures][2] = {};
+    bool picture_hand_valid_[2] = {};
+    XrTime picture_hand_time_[kMaxPictures] = {};
+    double hand_delay_ = 0.0;
+    bool hand_delay_known_ = false;
+    int filling_bank_ = -1;
+    LayerSource sources_[kMaxSubmitLayers];
+    uint32_t source_count_ = 0;
+    XrResult reported_error_ = XR_SUCCESS;
+    const char* reported_error_call_ = nullptr;
+    int error_lines_ = 0;
+    Stats game_stats_;
+    Stopwatch copy_watch_;
+    Span copy_span_, share_wait_, lock_wait_;
+
+    // Under lock_, with the runtime's context and the swapchains; the frame
+    // thread's in play.
+    CRITICAL_SECTION lock_;
+    std::atomic<int> lock_wanted_{0};  // the game thread waits for it
+    Bank banks_[kBanks];               // which one is whose: under share_
+    SwapchainImage images_[16];
+    uint32_t chosen_ = 0;  // banks this refresh may read (bits)
+    uint32_t queued_ = 0;  // banks whose read_done is still out
+    Choice choice_;
+    // The picture in the eye swapchains (-1 = none) and what it was drawn from.
+    int64_t filled_number_ = -1;
+    int filled_picture_ = 0;
+    uint32_t filled_update_ = 0;
+    double filled_fraction_ = 1.0;
+    // PaintQuads: this refresh's quads go into the eyes' pictures; where the
+    // head and the grips are for it.
+    quadpaint::Painter painter_;
+    bool painting_ = false;
+    XrPosef paint_head_ = {{0, 0, 0, 1}, {0, 0, 0}};
+    XrPosef paint_grip_[2] = {};
+    bool paint_grip_valid_[2] = {};
+    int missed_ = 0;  // refreshes missed before this one
+    XrView filled_view_[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+
+    // Under share_.
+    CRITICAL_SECTION share_;
+    Update updates_[kBanks];
+    int newest_ = 0;
+    uint32_t reading_ = 0;  // banks the frame thread may still read (bits)
+    uint32_t update_id_ = 0;
+    // The display's refreshes, in seconds from grid_base_ (set once, before
+    // the first is in the grid).
+    smoothplan::RefreshGrid grid_;
+    XrTime grid_base_ = 0;
+    XrTime refresh_time_ = 0;  // the latest refresh's predicted display time
+    XrDuration refresh_period_ = 0;
+    double refresh_seconds_ = 0.0;  // NowSeconds when it was given
+    XrResult end_result_ = XR_SUCCESS;
+    XrResult thread_error_ = XR_SUCCESS;
+    const char* thread_error_call_ = nullptr;
+    Stats thread_stats_;
+    ThreadTimes thread_times_;
     bool ready_ = false;
-    char status_[192] = "VR not started (OpenXR)";
+    char status_[512] = "VR not started (OpenXR)";
 };
 
 }  // namespace
 
-VRInterface* GetOpenXRBackend() {
+static OpenXRBackend& Backend() {
     static OpenXRBackend backend;
-    return &backend;
+    return backend;
 }
+
+VRInterface* GetOpenXRBackend() { return &Backend(); }
+
 
 }  // namespace vrmod

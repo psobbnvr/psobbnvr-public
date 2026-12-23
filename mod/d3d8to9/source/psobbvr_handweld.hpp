@@ -143,45 +143,6 @@ inline bool Build(Mesh& out, const DrawIn* in, int n) {
     return true;
 }
 
-// The draw's vertex data (data, stride, verts: the game's buffer, never
-// written to) copied into out with each vertex's position moved by the move
-// of the welded vertex it maps to, then rotated by the 3x3 rot (row-vector
-// convention: moved = move x rot). rot takes the welding frame's directions
-// into the draw's own space. A move that is exactly zero leaves its vertex's
-// bytes alone, so no moves reproduce the input bit for bit. When normals is
-// not null and the vertex format carries a normal (has_normal: it follows
-// the position), a MOVED vertex's normal is replaced by that welded normal
-// rotated by rot (an unmoved vertex keeps the game's own); the rest of the
-// vertex (diffuse, texture coordinates) is never touched. out holds at
-// least verts * stride bytes. SubstituteTurned below is the variant that
-// turns the game's own normals instead of replacing them.
-inline void Substitute(const Draw& draw, const uint8_t* data, unsigned stride, bool has_normal,
-                       const float (*moves)[3], const float (*normals)[3], const float rot[9],
-                       uint8_t* out) {
-    memcpy(out, data, (size_t)draw.verts * stride);
-    for (unsigned v = 0; v < draw.verts; v++) {
-        const unsigned w = draw.map[v];
-        uint8_t* vert = out + (size_t)v * stride;
-        const float* d = moves[w];
-        const bool moved = d[0] != 0.0f || d[1] != 0.0f || d[2] != 0.0f;
-        if (moved) {
-            float p[3];
-            memcpy(p, vert, sizeof(p));
-            p[0] += d[0] * rot[0] + d[1] * rot[3] + d[2] * rot[6];
-            p[1] += d[0] * rot[1] + d[1] * rot[4] + d[2] * rot[7];
-            p[2] += d[0] * rot[2] + d[1] * rot[5] + d[2] * rot[8];
-            memcpy(vert, p, sizeof(p));
-        }
-        if (moved && normals != nullptr && has_normal) {
-            const float* n = normals[w];
-            const float r[3] = {n[0] * rot[0] + n[1] * rot[3] + n[2] * rot[6],
-                                n[0] * rot[1] + n[1] * rot[4] + n[2] * rot[7],
-                                n[0] * rot[2] + n[1] * rot[5] + n[2] * rot[8]};
-            memcpy(vert + 12, r, sizeof(r));
-        }
-    }
-}
-
 // A turn that leaves a vertex's normal alone: exactly the identity, or all
 // zeros (so zero-initialized turn storage reads as "not turned").
 inline bool IsNoTurn(const float t[9]) {
@@ -195,13 +156,15 @@ inline bool IsNoTurn(const float t[9]) {
     return zero || identity;
 }
 
-// The copy for a shape change made of rigid turns and slides (whole finger
-// blocks turned about a pivot, the thumb slid without turning). Per welded
-// vertex w:
+// The draw's vertex data (data, stride, verts: the game's buffer, never
+// written to) copied into out, at least verts * stride bytes, with a shape
+// change made of rigid turns and slides (whole finger blocks turned about a
+// pivot, the thumb slid without turning). rot takes the welding frame's
+// directions into the draw's own space. Per welded vertex w:
 //   moves[w]  the vertex's whole displacement in the welding frame, the turn's
-//             own swing about its pivot already included; it is applied to
-//             the position exactly as Substitute applies it (moved = move x
-//             rot), and a move that is exactly zero leaves the position bytes.
+//             own swing about its pivot already included, added to the
+//             position after rot (row-vector convention: moved = move x rot);
+//             a move that is exactly zero leaves the position bytes.
 //   turns[w]  a 3x3 rotation in the welding frame, row-vector convention
 //             (turned = v x turn, rows at [0..2], [3..5], [6..8]); it only
 //             turns the normal. Identity or all zeros: not turned.

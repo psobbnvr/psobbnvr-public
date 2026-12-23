@@ -7,13 +7,15 @@
 // Detection: every text field is one edit-box class whose tick calls
 // EDIT_OPEN_ADDR while the field is open (bit 0 of +EDIT_FLAGS_OFFSET)
 // and 0x72F37C while closed. A detour on the open routine stamps the
-// frame it last ran; the field counts as open while the stamp is at most
-// 3 frames old. The same object gives the preview line: its text
-// (+EDIT_TEXT_OFFSET) and cursor (+EDIT_CURSOR_OFFSET).
+// tick it last ran; the field counts as open while the stamp is at most
+// one tick old. The same object gives the preview line: its text
+// (+EDIT_TEXT_OFFSET) and cursor (+EDIT_CURSOR_OFFSET). In a field the
+// game draws as asterisks (the login password) the line shows dots, and an
+// eye button at its end shows or hides the text; each opening starts hidden.
 //
 // Typing: printable characters reach the game only as WM_CHAR messages
 // (the window procedure fills a one-character slot the edit box reads),
-// so one WM_CHAR is posted per frame. Enter / Backspace are ignored there
+// so one WM_CHAR is posted per tick. Enter / Backspace are ignored there
 // and go through the synthetic DirectInput keys instead.
 //
 // Input: while the panel is up the controller belongs to it. A trigger
@@ -49,6 +51,10 @@ constexpr uintptr_t EDIT_TEXT_OFFSET = 0x2EC;    // wchar_t[0x80], NUL-terminate
 constexpr uintptr_t EDIT_CURSOR_OFFSET = 0x3EC;  // int, index into the text
 constexpr uintptr_t EDIT_FLAGS_OFFSET = 0x3F0;   // bit 0 = the field is open
 constexpr uint32_t EDIT_FLAG_OPEN = 1u;
+// Draw every character as '*': tested by the box's draw routine (0x730077),
+// set by 0x7312DC, which only the login window's password field calls
+// (0x76262D).
+constexpr uint32_t EDIT_FLAG_MASKED = 0x2000u;
 // "Game actions enabled": the open routine writes 0 each tick, the closed
 // routine and the destructor write 1, and the action reader (0x78FD68)
 // ignores key / pad actions while it is 0. Logged as a cross-check.
@@ -58,16 +64,16 @@ constexpr uintptr_t UI_FOCUS_BASE_ADDR = 0x00A98478;
 
 // DIK scancodes for the control keys (the key-state route).
 constexpr BYTE SC_BACKSPACE = 0x0E, SC_TAB = 0x0F, SC_ENTER = 0x1C;
-constexpr int KEY_PRESS_FRAMES = 3;
+constexpr int KEY_PRESS_TICKS = 2;  // game ticks the key is read down
 
 // ---- detection -------------------------------------------------------
 
 using EditTickFn = void(__fastcall*)(uintptr_t self, uintptr_t edx);
 inline EditTickFn original_tick = nullptr;
 inline bool installed = false;
-inline unsigned frame = 0;             // controller::OnFrame count
+inline unsigned frame = 0;             // game ticks (controller::OnFrame)
 inline uintptr_t edit_obj = 0;         // the last edit box that ticked
-inline unsigned edit_seen_frame = 0;   // ...and the frame it did
+inline unsigned edit_seen_frame = 0;   // ...and the tick it did
 inline bool edit_seen_valid = false;
 
 inline void __fastcall EditTickDetour(uintptr_t self, uintptr_t edx) {
@@ -125,7 +131,8 @@ inline int UiFocusWord() {
 // ---- layout ----------------------------------------------------------
 
 enum KeyKind : int {
-    KK_CHAR = 0, KK_BACKSPACE, KK_ENTER, KK_SHIFT, KK_CAPS, KK_SPACE
+    KK_CHAR = 0, KK_BACKSPACE, KK_ENTER, KK_SHIFT, KK_CAPS, KK_SPACE,
+    KK_REVEAL  // the eye on the text line, only in a masked field
 };
 
 struct KeyDef {
@@ -149,6 +156,8 @@ constexpr int TEXT_LINE_H = 56;
 constexpr int ROW_H = 64;
 constexpr int PAD = 10;
 constexpr int GAP = 6;
+constexpr RECT TEXT_LINE = {PAD + 8, 8, (LONG)PANEL_W - PAD - 8, TEXT_LINE_H};
+constexpr int REVEAL_W = 72;
 
 inline void AddRow(int row, float indent_units, const char* plain,
                    const char* shifted, const KeyDef* before, int nbefore,
@@ -193,12 +202,22 @@ inline void BuildLayout() {
     AddRow(2, 0.0f, "asdfghjkl;'", "ASDFGHJKL:\"", &caps, 1, &enter, 1);
     AddRow(3, 0.0f, "zxcvbnm,./", "ZXCVBNM<>?", &shift, 1, nullptr, 0);
     AddRow(4, 4.0f, "", "", &space, 1, nullptr, 0);
+    keys[key_count] = {0, 0, KK_REVEAL, 0.0f, ""};
+    key_rects[key_count] = {TEXT_LINE.right - REVEAL_W, TEXT_LINE.top,
+                            TEXT_LINE.right, TEXT_LINE.bottom};
+    key_count++;
 }
+
+inline bool masked = false;  // the game hides this field's text
+inline bool reveal = false;  // ...and the eye button shows it
+
+inline bool KeyShown(int i) { return keys[i].kind != KK_REVEAL || masked; }
 
 inline int KeyAt(int px, int py) {
     for (int i = 0; i < key_count; i++) {
         const RECT& r = key_rects[i];
-        if (px >= r.left && px < r.right && py >= r.top && py < r.bottom)
+        if (px >= r.left && px < r.right && py >= r.top && py < r.bottom &&
+            KeyShown(i))
             return i;
     }
     return -1;
@@ -217,15 +236,16 @@ inline unsigned flash_until = 0;
 inline bool prev_trig[2] = {};
 inline bool dirty = true;
 inline BYTE key_sc = 0;                // scancode being pressed (control keys)
-inline int key_frames = 0;
+inline int key_ticks = 0;              // game ticks left of its press
 inline char pending[128];              // characters queued for WM_CHAR
 inline int pending_head = 0, pending_tail = 0;
 inline HWND game_window = nullptr;
 inline wchar_t preview[0x90] = {};     // the field's text with a caret
+inline uintptr_t preview_obj = 0;      // the edit box it was read from
 inline void* dib_bits = nullptr;
 inline HBITMAP dib = nullptr;
 inline HDC dib_dc = nullptr;
-inline HFONT key_font = nullptr, text_font = nullptr;
+inline HFONT key_font = nullptr, small_key_font = nullptr, text_font = nullptr;
 
 inline bool Active() { return open; }
 
@@ -239,7 +259,7 @@ inline void QueueChar(char c) {
 
 inline void PressScancode(BYTE sc) {
     key_sc = sc;
-    key_frames = KEY_PRESS_FRAMES;
+    key_ticks = KEY_PRESS_TICKS;
 }
 
 inline HWND GameWindow() {
@@ -251,7 +271,7 @@ inline HWND GameWindow() {
     return game_window;
 }
 
-// One queued character per frame: the game's slot holds only one.
+// One queued character per tick: the game's slot holds only one.
 inline void PostPendingChar() {
     if (pending_head == pending_tail)
         return;
@@ -267,9 +287,18 @@ inline void PostPendingChar() {
 
 inline bool ReadPreview() {
     wchar_t next[0x90] = {};
+    const bool was_masked = masked;
+    masked = false;
     if (edit_obj != 0 &&
         diag::Accessible(edit_obj + EDIT_TEXT_OFFSET, 0x80 * 2, false) &&
-        diag::Accessible(edit_obj + EDIT_CURSOR_OFFSET, 4, false)) {
+        diag::Accessible(edit_obj + EDIT_CURSOR_OFFSET, 4, false) &&
+        diag::Accessible(edit_obj + EDIT_FLAGS_OFFSET, 4, false)) {
+        masked = (*reinterpret_cast<const uint32_t*>(edit_obj + EDIT_FLAGS_OFFSET) &
+                  EDIT_FLAG_MASKED) != 0;
+        if (edit_obj != preview_obj)
+            reveal = false;
+        preview_obj = edit_obj;
+        const bool dots = masked && !reveal;
         const wchar_t* text =
             reinterpret_cast<const wchar_t*>(edit_obj + EDIT_TEXT_OFFSET);
         int cursor = *reinterpret_cast<const int*>(edit_obj + EDIT_CURSOR_OFFSET);
@@ -282,7 +311,7 @@ inline bool ReadPreview() {
         for (int i = 0; i < n; i++) {
             if (i == cursor)
                 next[o++] = L'|';
-            next[o++] = text[i];
+            next[o++] = dots ? L'\x2022' : text[i];
         }
         if (cursor == n)
             next[o++] = L'|';
@@ -294,7 +323,7 @@ inline bool ReadPreview() {
         wcscpy_s(preview, next);
         return true;
     }
-    return false;
+    return masked != was_masked;
 }
 
 // ---- rasterization ---------------------------------------------------
@@ -324,11 +353,58 @@ inline bool EnsureDib() {
                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                            CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                            DEFAULT_PITCH | FF_SWISS, "Segoe UI");
+    small_key_font = CreateFontA(-24, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                                 DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                 CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
+                                 DEFAULT_PITCH | FF_SWISS, "Segoe UI");
     text_font = CreateFontA(-32, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                             CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY,
                             DEFAULT_PITCH | FF_SWISS, "Segoe UI");
     return true;
+}
+
+// The eye on the show-password button, struck through while the text is
+// hidden. Drawn from distances for smooth edges, straight into the bitmap
+// (call GdiFlush first); an icon font may be missing under Wine.
+inline void DrawEye(const RECT& r, COLORREF ink, COLORREF fill, bool struck) {
+    constexpr float HALF_W = 19.0f, HALF_H = 11.5f;  // the lids' outline
+    constexpr float PEN = 1.7f, PUPIL = 5.5f;        // half width, radius
+    // Each lid is an arc of a circle LID_R centred LID_C above / below.
+    constexpr float LID_C = (HALF_W * HALF_W - HALF_H * HALF_H) / (2.0f * HALF_H);
+    constexpr float LID_R = LID_C + HALF_H;
+    constexpr float SLASH = 14.0f;                   // half its run, each way
+    const auto blend = [](uint32_t& p, COLORREF c, float cover) {
+        if (cover <= 0.0f)
+            return;
+        if (cover > 1.0f)
+            cover = 1.0f;
+        const auto mix = [cover](uint32_t from, uint32_t to) {
+            return (uint32_t)((float)from + ((float)to - (float)from) * cover + 0.5f);
+        };
+        p = mix(p >> 16 & 0xFF, GetRValue(c)) << 16 |
+            mix(p >> 8 & 0xFF, GetGValue(c)) << 8 | mix(p & 0xFF, GetBValue(c));
+    };
+    const float cx = (float)(r.left + r.right) * 0.5f;
+    const float cy = (float)(r.top + r.bottom) * 0.5f;
+    for (LONG y = r.top; y < r.bottom; y++) {
+        uint32_t* const row = (uint32_t*)dib_bits + (size_t)y * PANEL_W;
+        for (LONG x = r.left; x < r.right; x++) {
+            const float dx = (float)x + 0.5f - cx, dy = (float)y + 0.5f - cy;
+            const float lids = fmaxf(hypotf(dx, dy - LID_C), hypotf(dx, dy + LID_C)) - LID_R;
+            blend(row[x], ink, 0.5f - (fabsf(lids) - PEN));
+            if (!struck) {
+                blend(row[x], ink, 0.5f - (hypotf(dx, dy) - PUPIL));
+            } else {
+                // The slash from the upper left, with a gap on both sides.
+                float along = (dx + dy) * 0.5f;
+                along = fmaxf(-SLASH, fminf(SLASH, along));
+                const float off = hypotf(dx - along, dy - along);
+                blend(row[x], fill, 0.5f - (off - 3.0f * PEN));
+                blend(row[x], ink, 0.5f - (off - PEN));
+            }
+        }
+    }
 }
 
 inline void Rasterize() {
@@ -345,24 +421,28 @@ inline void Rasterize() {
     SetBkMode(dc, TRANSPARENT);
     // The field's text.
     HGDIOBJ old_font = SelectObject(dc, text_font);
-    RECT line = {PAD + 8, 8, (LONG)PANEL_W - PAD - 8, TEXT_LINE_H};
+    const RECT line = TEXT_LINE;
     HBRUSH line_bg = CreateSolidBrush(RGB(14, 16, 24));
     FillRect(dc, &line, line_bg);
     DeleteObject(line_bg);
     SetTextColor(dc, RGB(255, 255, 255));
-    RECT line_text = {line.left + 10, line.top, line.right - 10, line.bottom};
+    RECT line_text = {line.left + 10, line.top,
+                      line.right - 10 - (masked ? REVEAL_W : 0), line.bottom};
     DrawTextW(dc, preview, -1, &line_text,
               DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     // The keys.
     SelectObject(dc, key_font);
     const bool upper = shift != caps;
     for (int i = 0; i < key_count; i++) {
+        if (!KeyShown(i))
+            continue;
         const KeyDef& d = keys[i];
         const RECT& r = key_rects[i];
         const bool hovered = hover[0] == i || hover[1] == i;
         const bool flashing = flash_key == i && frame < flash_until;
         const bool latched = (d.kind == KK_SHIFT && shift) ||
-                             (d.kind == KK_CAPS && caps);
+                             (d.kind == KK_CAPS && caps) ||
+                             (d.kind == KK_REVEAL && reveal);
         COLORREF fill = RGB(58, 64, 84);
         COLORREF ink = RGB(255, 255, 255);
         if (latched)
@@ -379,6 +459,11 @@ inline void Rasterize() {
         RECT rr = r;
         FillRect(dc, &rr, b);
         DeleteObject(b);
+        if (d.kind == KK_REVEAL) {
+            GdiFlush();
+            DrawEye(r, ink, fill, !reveal);
+            continue;
+        }
         SetTextColor(dc, ink);
         char label[16];
         if (d.kind == KK_CHAR) {
@@ -387,8 +472,16 @@ inline void Rasterize() {
         } else {
             strncpy_s(label, d.label, _TRUNCATE);
         }
+        // A label too wide for its key (Backspace) takes the smaller font.
+        SIZE size = {};
+        GetTextExtentPoint32A(dc, label, (int)strlen(label), &size);
+        const bool tight = size.cx > rr.right - rr.left - 8;
+        if (tight)
+            SelectObject(dc, small_key_font);
         DrawTextA(dc, label, -1, &rr,
                   DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        if (tight)
+            SelectObject(dc, key_font);
     }
     SelectObject(dc, old_font);
     GdiFlush();
@@ -552,17 +645,16 @@ inline void Close(const char* why) {
     hover[0] = hover[1] = -1;
     shift = false;
     pending_head = pending_tail = 0;
-    key_frames = 0;
+    key_ticks = 0;
     vrmod::Get()->HidePanel(PANEL_SLOT);  // takes the rays with it
 }
 
 
-// Detection + open/close edges. Called every controller::OnFrame (before
-// the controller decides who owns the frame).
-inline void Tick() {
-    frame++;
+// Detection + open/close edges: from Tick, and from Present after the game's
+// update, so a field that just opened has its panel in that frame.
+inline void Detect() {
     constexpr bool force_show = false;
-    const bool seen = edit_seen_valid && (frame - edit_seen_frame) <= 3u;
+    const bool seen = edit_seen_valid && (frame - edit_seen_frame) <= 1u;
     // Log each change of the detector or its cross-checks.
     const int open_bit = BoxOpenBit(), actions = ActionsEnabled(),
               focus = UiFocusWord();
@@ -587,8 +679,9 @@ inline void Tick() {
         hover[0] = hover[1] = -1;
         prev_trig[0] = prev_trig[1] = true;  // a held trigger must not fire on open
         pending_head = pending_tail = 0;
-        key_frames = 0;
+        key_ticks = 0;
         preview[0] = 0;
+        masked = reveal = false;
         dirty = true;
         diag::Log("vrkeyboard: open%s (panel %.2f m ahead, %.2f m down, %.2f m wide)",
                   force_show ? " (forced)" : "", vrmod::config.keyboard_distance_m,
@@ -598,10 +691,17 @@ inline void Tick() {
     }
 }
 
+// Called every controller::OnFrame (before the controller decides who owns
+// the frame).
+inline void Tick() {
+    frame++;
+    Detect();
+}
+
 inline void Activate(int key, int hand) {
     const KeyDef& d = keys[key];
     flash_key = key;
-    flash_until = frame + 4;
+    flash_until = frame + 2;
     switch (d.kind) {
     case KK_CHAR: {
         const bool upper = shift != caps;
@@ -625,17 +725,17 @@ inline void Activate(int key, int hand) {
     case KK_CAPS:
         caps = !caps;
         break;
+    case KK_REVEAL:
+        reveal = !reveal;
+        break;
     }
     vrmod::Get()->HapticPulse(hand, 0.03f, 0.7f);
     dirty = true;
 }
 
-// Drive the open panel with this frame's controller state; adds the
-// control keys it is pressing through `add` (the controller's key list).
-template <typename AddFn>
-inline void Drive(const vrmod::ControllerState& cs, AddFn& add) {
-    if (!open)
-        return;
+// The rays, the hovered key and the triggers. The same controller state again
+// changes nothing.
+inline void Point(const vrmod::ControllerState& cs) {
     BuildLayout();
     const float press = vrmod::config.controller_press;
     for (int h = 0; h < 2; h++) {
@@ -666,23 +766,37 @@ inline void Drive(const vrmod::ControllerState& cs, AddFn& add) {
         }
         prev_trig[h] = trig;
     }
-    if (key_frames > 0) {
-        key_frames--;
+}
+
+// Redraws the panel if anything on it changed.
+inline void Refresh() {
+    if (ReadPreview())
+        dirty = true;
+    if (!dirty)
+        return;
+    dirty = false;
+    Rasterize();
+    if (dib_bits != nullptr)
+        vrmod::Get()->ShowPanel(PANEL_SLOT, (const uint32_t*)dib_bits,
+                                PANEL_W, PANEL_H, pose_m,
+                                vrmod::config.keyboard_width_m);
+}
+
+// Drive the open panel with this frame's controller state; adds the
+// control keys it is pressing through `add` (the controller's key list).
+template <typename AddFn>
+inline void Drive(const vrmod::ControllerState& cs, AddFn& add) {
+    if (!open)
+        return;
+    Point(cs);
+    if (key_ticks > 0) {
+        key_ticks--;
         add(key_sc);
     }
     PostPendingChar();
-    if (ReadPreview())
-        dirty = true;
     if (flash_key >= 0 && frame == flash_until)
         dirty = true;
-    if (dirty) {
-        dirty = false;
-        Rasterize();
-        if (dib_bits != nullptr)
-            vrmod::Get()->ShowPanel(PANEL_SLOT, (const uint32_t*)dib_bits,
-                                    PANEL_W, PANEL_H, pose_m,
-                                    vrmod::config.keyboard_width_m);
-    }
+    Refresh();
 }
 
 

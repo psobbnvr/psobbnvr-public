@@ -110,6 +110,15 @@ void LoadConfig() {
     config.layer_pad = (int)settings::GetInt("vr", "layer_pad", 1, path);
     if (config.layer_pad < 0 || config.layer_pad > 2)
         config.layer_pad = 1;
+    config.smooth_camera = (int)settings::GetInt("vr", "smooth_camera", 0, path);
+    if (config.smooth_camera < 1 || config.smooth_camera > kMaxPictures ||
+        !config.backend_openxr)
+        config.smooth_camera = 0;
+    config.smooth_arms = settings::GetInt("vr", "smooth_arms", 0, path) != 0;
+    read_float("smooth_arms_reach", -0.001f, 1.001f, config.smooth_arms_reach);
+    config.smooth_characters = (int)settings::GetInt("vr", "smooth_characters", 0, path);
+    if (config.smooth_characters < 0 || config.smooth_characters > 2)
+        config.smooth_characters = 0;
     config.vr_fail_message =
         settings::GetInt("vr", "vr_fail_message", 1, path) != 0;
     config.vr_fail_exit =
@@ -145,6 +154,10 @@ void LoadConfig() {
     read_float("cull_fov_scale", 0.05f, 1.0f, config.cull_fov_scale);
     read_float("cull_fov_scale_town", 0.0f, 1.0f, config.cull_fov_scale_town);
     read_float("draw_distance_scale", 0.24f, 16.001f, config.draw_distance_scale);
+    read_float("detail_shadow_tilt_deg", -0.001f, 60.001f, config.detail_shadow_tilt_deg);
+    read_float("detail_shadow_dir_deg", -360.001f, 360.001f, config.detail_shadow_dir_deg);
+    read_float("detail_shadow_size", 49.999f, 400.001f, config.detail_shadow_size);
+    read_float("detail_shadow_darkness", -0.001f, 1.001f, config.detail_shadow_darkness);
     read_float("turn_speed_scale", 0.049f, 1.001f, config.turn_speed_scale);
     config.back_strafe = settings::GetInt("vr", "back_strafe", 1, path) != 0;
     read_float("back_speed_scale", 0.299f, 1.001f, config.back_speed_scale);
@@ -346,11 +359,6 @@ void LoadConfig() {
     config.melee_angle_follow = config.melee_angle_follow < 0.0f ? 0.0f
                                  : config.melee_angle_follow > 1.0f ? 1.0f
                                                                     : config.melee_angle_follow;
-    config.hand_close = settings::GetInt("vr", "hand_close", 1, path) != 0 ? 1 : 0;
-    read_float("hand_close_gap_cm", -0.001f, 5.001f, config.hand_close_gap_cm);
-    read_float("hand_close_reach_cm", -0.001f, 20.001f, config.hand_close_reach_cm);
-    read_float("hand_close_cap_cm", -0.001f, 10.001f, config.hand_close_cap_cm);
-    read_float("hand_close_fade_cm", -0.001f, 20.001f, config.hand_close_fade_cm);
     config.hand_fit = settings::GetInt("vr", "hand_fit", 1, path) != 0 ? 1 : 0;
     // The rule where nothing clears: "rest" (as the game has it) or "least"
     // (the least bad); any other value keeps the default.
@@ -468,7 +476,7 @@ void LoadConfig() {
               "stick_locomotion=%d head_move=%d world_scale=%.2f eye_height_auto=%d "
               "eye_offset_m=%.2f hand_presence=%d ik_arms=%d hud_layer=%d hud_lock=%d "
               "hud_follow=%.0f/%.2f/%.2f menu %.0f menu_lock=%d "
-              "allow_any_runtime=%d layer_pad=%d vr_fail_message=%d vr_fail_exit=%d; "
+              "allow_any_runtime=%d layer_pad=%d smooth_camera=%d vr_fail_message=%d vr_fail_exit=%d; "
               "[bindings] %s",
               config.enabled ? 1 : 0, config.backend_openxr ? "openxr" : "openvr",
               config.controllers ? 1 : 0, config.stick_locomotion ? 1 : 0,
@@ -480,6 +488,7 @@ void LoadConfig() {
               config.hud_follow_glide_s, config.hud_follow_menu_deg,
               config.menu_lock ? 1 : 0,
               config.allow_any_runtime ? 1 : 0, config.layer_pad,
+              config.smooth_camera,
               config.vr_fail_message ? 1 : 0, config.vr_fail_exit ? 1 : 0,
               bind_n > 0 ? "section present" : "section absent (defaults)");
     diag::Log("launch: openvr_api.dll %s, openxr_loader.dll %s",
@@ -555,7 +564,7 @@ void ReportLaunchFailure(const char* error) {
         ExitAfterFailureBox();
         return;
     }
-    char text[1400];
+    char text[2048];
     // Under Wine / Proton the Windows checklist is the wrong advice: name
     // what Proton's 32-bit OpenXR bridge needs instead.
     if (WineVersion() != nullptr) {
@@ -586,7 +595,9 @@ void ReportLaunchFailure(const char* error) {
              "the stable channel is fine).\n"
              "  2. SteamVR is set as the OpenXR runtime (SteamVR Settings > "
              "OpenXR > Set SteamVR as OpenXR runtime). The Meta Quest Link "
-             "app switches this back to its own runtime after updates.\n"
+             "app switches this back to its own runtime after updates. "
+             "Virtual Desktop uses its own by default: update it to 1.34.22 "
+             "or later and set its Preferred OpenXR Runtime to SteamVR.\n"
              "  3. The headset is connected and SteamVR shows it (Quest: "
              "connect through Steam Link, then launch the game).\n\n"
              "Then relaunch. The psobbvr-*.log files in the game folder have "
@@ -707,7 +718,7 @@ public:
     bool Ready() const override { return ready_; }
 
     bool AttachEyeTextures(HANDLE shared_wide,
-                           UINT eye_width, UINT eye_height) override {
+                           UINT eye_width, UINT eye_height, int) override {
         if (!ready_ || d3d11_device_ == nullptr)
             return false;
         ReleaseEyeTextures();

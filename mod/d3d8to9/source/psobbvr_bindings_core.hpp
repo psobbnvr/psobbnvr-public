@@ -91,11 +91,11 @@ constexpr InputToken kInputs[] = {
 };
 constexpr int kInputCount = sizeof(kInputs) / sizeof(kInputs[0]);
 
-// HOLD = keys down while the chord is held. ONESHOT = a kOneShotFrames
+// HOLD = keys down while the chord is held. ONESHOT = a kOneShotTicks
 // press per chord press, for keys the game re-triggers while held (Tab,
 // hotkeys). RECENTER = VR recenter on the press edge, no key.
 enum Mode : int { MODE_HOLD = 0, MODE_ONESHOT = 1, MODE_RECENTER = 2 };
-constexpr int kOneShotFrames = 3;  // ~1.5 game ticks (two mapper calls per tick)
+constexpr int kOneShotTicks = 2;  // game ticks the key is read down
 // Where an action applies; decided at the press edge, held to release.
 enum Scope : int { SCOPE_FIELD = 1, SCOPE_MENU = 2, SCOPE_BOTH = 3 };
 

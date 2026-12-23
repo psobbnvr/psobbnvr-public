@@ -67,6 +67,14 @@ inline bool Has(const char* section, const char* key, const char* path) {
     return !(v[0] == '\x01' && v[1] == '\0');
 }
 
+// The game's d3d8.dll from before the mod (on PSOBB.io its widescreen and
+// graphics patch), renamed by the player so flat play can still use it.
+constexpr const char* kOriginalD3D8 = "d3d8-original.dll";
+// Settings of PSOBB.io's d3d8.dll, which writes the file when it is missing:
+// a folder holding it belongs to a client that needs that DLL (its plugins
+// show a black screen on Windows' own Direct3D 8).
+constexpr const char* kOriginalD3D8Settings = "widescreen.cfg";
+
 // GetPrivateProfileIntA over both files.
 inline UINT GetInt(const char* section, const char* key, INT def, const char* user_path) {
     if (Has(section, key, user_path))
@@ -74,6 +82,26 @@ inline UINT GetInt(const char* section, const char* key, INT def, const char* us
     char d[MAX_PATH];
     DefaultsPath(user_path, d, sizeof(d));
     return GetPrivateProfileIntA(section, key, def, d);
+}
+
+// `name` in the game's own folder. False when the path cannot be built.
+inline bool GameFolderPath(const char* name, char* out, size_t cap) {
+    const DWORD n = GetModuleFileNameA(nullptr, out, (DWORD)cap);
+    char* slash = (n != 0 && n < cap) ? strrchr(out, '\\') : nullptr;
+    if (slash == nullptr)
+        return false;
+    slash[1] = '\0';
+    return strncat_s(out, cap, name, _TRUNCATE) == 0;
+}
+
+// The VR Enabled setting ([vr] enabled) of the running game. When it is
+// off both proxy DLLs step aside and the game plays as if the mod were not
+// installed. Safe while the DLLs are being loaded.
+inline bool VrEnabled() {
+    char ini[MAX_PATH];
+    if (!GameFolderPath("psobbvr.ini", ini, sizeof(ini)))
+        return true;
+    return GetInt("vr", "enabled", 1, ini) != 0;
 }
 
 // GetPrivateProfileStringA over both files.
@@ -195,6 +223,11 @@ inline constexpr Retired kRetired[] = {
     {"vr", "gun_fire_pitch_deg", "15"},
     {"vr", "gun_fire_ray", "1"},
     {"vr", "hand_autocapture", "1"},
+    {"vr", "hand_close", "1"},
+    {"vr", "hand_close_cap_cm", "2"},
+    {"vr", "hand_close_fade_cm", "3"},
+    {"vr", "hand_close_gap_cm", "1"},
+    {"vr", "hand_close_reach_cm", "4"},
     {"vr", "hand_marker", "0"},
     {"vr", "hand_mirror_axis", "0"},
     {"vr", "head_steer_deadzone_deg", "8"},

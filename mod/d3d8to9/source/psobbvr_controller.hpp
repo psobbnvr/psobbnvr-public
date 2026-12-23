@@ -1,6 +1,6 @@
 #pragma once
 
-// Controller -> game input. Each frame this reads the VR controller state
+// Controller -> game input. Each game tick this reads the VR controller state
 // and:
 //  - pushes the bound keys as synthetic keyboard state into the dinput8
 //    proxy (PsobbvrSetSyntheticKeys). The game's actions read the keyboard
@@ -34,6 +34,13 @@
 // for the swing (swing_attack=1 arms all three instead). Guns and bare
 // hands press directly. With a twin weapon either hand's swing counts
 // (LeftSwingActive).
+//
+// When it runs, within a game tick: OnFrame at BeginScene, on fresh
+// controller state and before the game's update; the update; the game's
+// keyboard read; AfterUpdate in Present, before new controller state comes.
+// A key pushed in OnFrame is therefore read once that tick and acted on in
+// the next update, and one pushed later than that read would be replaced
+// before the next.
 
 #include <cmath>
 #include <windows.h>
@@ -58,9 +65,10 @@ inline SetKeysFn set_keys_fn = nullptr;
 inline bool set_keys_resolved = false;
 // Triggers. In the field they are the palette: right = bottom (Down),
 // left = left (Left), both = right (Right). A fresh press waits
-// TRIG_CHORD_SETTLE OnFrame calls (two per game tick) so a two-trigger
-// chord can form before the single-trigger action fires. In menus: right
-// = Enter, left = Backspace. The role is fixed at press time and held to
+// TRIG_CHORD_SETTLE game ticks (the last one ends in AfterUpdate) so a
+// two-trigger chord can form before the single-trigger action fires. In
+// menus: right = Enter, left = Backspace. The role is fixed at press time
+// and held to
 // release, so a confirm that closes the menu does not turn the held
 // trigger into an attack. The reverse: a field hold that a menu takes over
 // (the press talked to an NPC, or brought back the death prompt) goes
@@ -77,7 +85,7 @@ inline bool set_keys_resolved = false;
 // tech. For an attack or empty slot, late
 // escalation and one-finger de-escalation are free. An uncalibrated arrow
 // or unreadable palette falls back to the strict rules.
-constexpr int TRIG_CHORD_SETTLE = 3;  // ~1.5 game ticks (~50 ms)
+constexpr int TRIG_CHORD_SETTLE = 2;  // game ticks (67 ms)
 inline bool prev_rtrig = false, rtrig_menu = false;
 inline bool prev_ltrig = false, ltrig_menu = false;
 inline bool rtrig_dropped = false, ltrig_dropped = false;  // field hold a menu took over
@@ -253,9 +261,9 @@ inline bool GameModalPrompt() {
 }
 
 // Per-hand speed sampling: grip speed in m/s in tracking space (the
-// physical hand speed, unaffected by recenter). BeginScene runs twice per
-// game tick on the same pose, so only pose changes are sampled, timed by
-// QPC. Feeds the swing detector and the 'swingtrace' log. Hand 1 (right)
+// physical hand speed, unaffected by recenter). Only pose changes are
+// sampled (a tick without Present brings none), timed by QPC. Feeds the
+// swing detector and the 'swingtrace' log. Hand 1 (right)
 // samples in the swing modes; hand 0 (left) with a twin weapon or when it
 // may cast (cast_left_hand).
 struct HandSwing {
@@ -292,8 +300,10 @@ inline bool sw_armed_tech_left = false;  // a technique the left hand casts
                                          // too (TechLeftCasts)
 inline LONGLONG sw_fire_qpc = 0; // last fire time (the swing stamp)
 inline int sw_fire_hand = 1;     // the hand that made the last fire
-inline int sw_fire_frames = 0;   // OnFrame calls left of the synthetic press
-inline int sw_gap_frames = 0;    // forced-release calls after the press
+constexpr int SW_PRESS_TICKS = 2;  // game ticks the synthetic press is held...
+constexpr int SW_GAP_TICKS = 1;    // ...and then forced up (the game wants edges)
+inline int sw_fire_ticks = 0;    // game ticks left of the synthetic press
+inline int sw_gap_ticks = 0;     // game ticks left of the forced release
 inline BYTE sw_fire_key = 0;     // the key being synthesized
 
 // The left hand's swing counts with a twin weapon (one half per hand):
@@ -327,7 +337,7 @@ inline void SwingSample(int hand, const vrmod::ControllerState& cs,
     const float p[3] = {pose._41 / ws, pose._42 / ws, pose._43 / ws};
     if (h.prev_valid && p[0] == h.prev_pos[0] && p[1] == h.prev_pos[1] &&
         p[2] == h.prev_pos[2])
-        return;  // second BeginScene of the tick - same located pose
+        return;  // no new pose since the last sample
     LARGE_INTEGER qpc;
     QueryPerformanceCounter(&qpc);
     if (st_qpf == 0) {
@@ -353,7 +363,7 @@ inline void SwingSample(int hand, const vrmod::ControllerState& cs,
 
 // The swing detector, per hand. swing_confirm consecutive samples >=
 // swing_onset while armed (outside the refractory window) fire the armed
-// key as a ~2-tick press followed by at least one released tick (the game
+// key as an SW_PRESS_TICKS press followed by SW_GAP_TICKS released (the game
 // wants edges). After a fire the hand must slow below swing_release
 // before it can fire again. Samples above swing_glitch_cap are tracking
 // pose snaps (they arrive flagged TRACKED) and are ignored without
@@ -379,13 +389,13 @@ inline void SwingDetectHand(int hand) {
                 double(h.prev_qpc - h.last_fire_qpc) / double(st_qpf) >=
                     c.swing_refractory_s;
             if (!h.swinging && h.above >= c.swing_confirm &&
-                sw_gap_frames == 0 && refractory_ok) {
+                sw_gap_ticks == 0 && refractory_ok) {
                 h.swinging = true;
                 h.last_fire_qpc = h.prev_qpc;
                 sw_fire_qpc = h.prev_qpc;
                 sw_fire_hand = hand;
                 sw_fire_key = sw_armed_key;
-                sw_fire_frames = 4;  // ~2 game ticks held
+                sw_fire_ticks = SW_PRESS_TICKS;
                 diag::Log("swingattack: FIRE key 0x%02X at %.2f m/s (%s)%s",
                           sw_fire_key, h.speed, hn,
                           sw_fire_key == SW_KEY_STAMP   ? " (stamp only)"
@@ -602,12 +612,13 @@ inline int wp_combo_step = -1;         // +0x8B4 at decision (combo re-arm)
 inline float wp_prev_clock = -1.0f;    // last observed clock (restart det.)
 inline bool wp_warping = false;        // maintaining the warp write
 inline float wp_target = 0.0f;         // the maintained warp-to value
-inline int wp_delay = 0;               // frames before the first write:
-                                       // the swing animation starts a
-                                       // tick after stage 3 (0x7AA4C8
+inline unsigned long wp_entry_tick = 0;  // GameTicks() at the attack's
+                                       // entry; no write before the next
+                                       // tick: the swing animation starts
+                                       // a tick after stage 3 (0x7AA4C8
                                        // sets +0xB8 and +0xBA together
                                        // and zeroes the clock), so an
-                                       // entry-frame write is wiped
+                                       // entry-tick write is wiped
 inline int wp_writes = 0;              // maintain-write count (1 = the
                                        // write stuck; large = the game
                                        // rewrites +0xC0 each tick)
@@ -840,7 +851,7 @@ inline void SwingWarp(bool gameplay_drives) {
                       charged ? "native charge" : "native press",
                       combo_step, restarted ? ", chain" : "");
         } else {
-            wp_delay = 2;  // ~1 game tick: let the swing anim start
+            wp_entry_tick = GameTicks();  // let the swing anim start
         }
     }
     wp_prev_clock = clock_now;
@@ -1017,13 +1028,11 @@ inline void SwingWarp(bool gameplay_drives) {
         }
         return;
     }
-    // Let the swing animation actually start (see wp_delay), then
+    // Let the swing animation actually start (see wp_entry_tick), then
     // wait out any blend: while +0xB8 != +0xBA the crossing test is
     // gated and the clock may still be rewritten by the blend-in.
-    if (wp_delay > 0) {
-        wp_delay--;
+    if (GameTicks() == wp_entry_tick)
         return;
-    }
     if (*reinterpret_cast<short*>(entity + ENT_ANIM_CUR_OFF) !=
         *reinterpret_cast<short*>(entity + ENT_ANIM_NEXT_OFF))
         return;
@@ -1332,6 +1341,23 @@ inline bool HotkeyPress(int action, unsigned char key) {
     return true;
 }
 
+// The armed hotkey lives only while its chord is held, and drops on a menu,
+// takeover loss or the timeout.
+inline void HotkeyExpire(bool menu_mode, bool gameplay_drives, LONGLONG now) {
+    if (hk_armed_key == 0)
+        return;
+    const double armed_s = trig_qpf > 0
+        ? double(now - hk_armed_qpc) / double(trig_qpf) : 0.0;
+    const bool held = bindings::ActionHeld(hk_armed_action);
+    if (held && !menu_mode && gameplay_drives &&
+        armed_s <= vrmod::config.hotkey_arm_timeout_s)
+        return;
+    diag::Log("hotkeyarm: DISARMED key 0x%02X (%s)", hk_armed_key,
+              !held ? "released" : menu_mode ? "menu"
+                    : !gameplay_drives ? "takeover off" : "timeout");
+    hk_armed_key = 0;
+}
+
 // Is any hotkey chord held (its button down since the press that picked
 // it), armed or pressed through? A bare grip is not a chord.
 inline bool AnyHotkeyHeld() {
@@ -1365,6 +1391,18 @@ inline bool PaletteArrowArms(BYTE arrow, bool ctrl_swap,
     if (t == 3 || t == 5)
         return allow_tech;
     return false;
+}
+
+// Is a trigger chord's attack one the swing fires (hk_swing_mode: the
+// tick's armed-swing context)?
+inline bool TriggerSwings(BYTE arrow) {
+    return hk_swing_mode && (vrmod::config.swing_attack == 1 || arrow == K_DOWN);
+}
+// Does the chord arm for the swing (else it presses through)?
+inline bool TriggerArms(BYTE arrow, bool ctrl_swap) {
+    const bool attack = TriggerSwings(arrow);
+    return (attack || hk_cast_mode) &&
+           PaletteArrowArms(arrow, ctrl_swap, attack, hk_cast_mode);
 }
 
 
@@ -1418,7 +1456,78 @@ inline void SnapTurnPoll(bool on, bool turn_ok, bool field, float x, float y,
     }
 }
 
-// Called every frame from BeginScene, before movement::OnFrame so the
+// What OnFrame leaves for AfterUpdate.
+struct TickInput {
+    bool live = false;           // OnFrame mapped the controllers this tick
+    BYTE settled_trigger = 0;    // the single trigger whose settle window
+                                 // ends with this tick; 0 = none
+    BYTE pushed_arrow = 0;       // the one palette arrow pushed in the field
+                                 // without Ctrl; 0 = none or several
+    unsigned held_mods = 0;      // the grips held, bindcore::MOD_*
+    bool snap_on = false;        // SnapTurnPoll's inputs
+    float side_sign = 1.0f;
+};
+inline TickInput tick_input;
+
+// Does the right stick turn the player? Not while a menu owns it (with the
+// Quick Menu up, our own latch, X stays the turn), a hotkey-flick grip is
+// held or the spell wheel has it.
+inline bool StickTurns(bool menu_mode, unsigned held_mods) {
+    return (!menu_mode || bindings::quick_menu_open) &&
+           !bindings::StickIsSelector(held_mods) && !wheelinput::OwnsStick();
+}
+
+// Menu mode = a non-gameplay screen, the game's UI focus, a modal
+// prompt, or the shrunken-viewport latch (a fallback for moments the
+// focus chain is unreadable; it only sees the field menu).
+inline bool MenuMode(bool gameplay_drives) {
+    const bool menu_mode =
+        !gameplay_drives || GameUiFocused() || GameModalPrompt() ||
+        stereo::menu_viewport_active;
+    diag::ui_focused = menu_mode;  // the menu-routing trace counts these frames
+    return menu_mode;
+}
+
+// No controllers, not focused, or the on-screen keyboard has them (keyboard):
+// everything but the pushed keys back to neutral.
+inline void GoNeutral(bool keyboard) {
+    movement::stick_move_active = false;
+    movement::stick_turn_scale = -1.0f;
+    movement::stick_raw_active = false;
+    movement::stick_raw_side = movement::stick_raw_fwd =
+        movement::stick_raw_turn = 0.0f;
+    bindings::Reset();
+    hk_armed_key = 0;
+    wheelinput::Cancel(keyboard ? "the on-screen keyboard took the controllers"
+                                : "no controller input");
+    // A trigger still held when the keyboard closes (its Enter closed
+    // the field) stays silent until released: read as a fresh pull it
+    // would confirm again in a menu and reopen the field.
+    prev_rtrig = prev_ltrig = keyboard;
+    rtrig_menu = ltrig_menu = false;
+    rtrig_dropped = ltrig_dropped = keyboard;
+    prev_rt_field = prev_lt_field = false;
+    rt_spent = lt_spent = false;
+    trig_active = 0;
+    trig_settle = TRIG_CHORD_SETTLE;
+    // Drop all armed-swing state; nothing stays latched.
+    for (HandSwing& h : sw_hand) {
+        h.prev_valid = false;
+        h.fresh = false;
+        h.above = 0;
+        h.swinging = false;
+    }
+    sw_armed_key = 0;
+    sw_armed_melee = false;
+    sw_armed_tech_left = false;
+    sw_fire_ticks = sw_gap_ticks = 0;
+    ch_holding = ch_done = false;
+    ch_above[0] = ch_above[1] = 0;
+    ch_ours = ch_was_charging = false;
+    tick_input = TickInput();
+}
+
+// Called every game tick from BeginScene, before movement::OnFrame so the
 // turn-rate scale is set when it refreshes the rate. gameplay_drives =
 // the camera takeover is driving this frame.
 inline void OnFrame(bool gameplay_drives) {
@@ -1435,42 +1544,8 @@ inline void OnFrame(bool gameplay_drives) {
     vrkeyboard::Tick();
     const bool kbd_modal = have && vrkeyboard::Active();
     if (!have || kbd_modal) {
-        // No controllers, not focused, or the keyboard owns the frame:
-        // everything back to neutral.
         PushKeys(nullptr, 0);
-        movement::stick_move_active = false;
-        movement::stick_turn_scale = -1.0f;
-        movement::stick_raw_active = false;
-        movement::stick_raw_side = movement::stick_raw_fwd =
-            movement::stick_raw_turn = 0.0f;
-        bindings::Reset();
-        hk_armed_key = 0;
-        wheelinput::Cancel(kbd_modal ? "the on-screen keyboard took the controllers"
-                                     : "no controller input");
-        // A trigger still held when the keyboard closes (its Enter closed
-        // the field) stays silent until released: read as a fresh pull it
-        // would confirm again in a menu and reopen the field.
-        prev_rtrig = prev_ltrig = kbd_modal;
-        rtrig_menu = ltrig_menu = false;
-        rtrig_dropped = ltrig_dropped = kbd_modal;
-        prev_rt_field = prev_lt_field = false;
-        rt_spent = lt_spent = false;
-        trig_active = 0;
-        trig_settle = TRIG_CHORD_SETTLE;
-        // Drop all armed-swing state; nothing stays latched.
-        for (HandSwing& h : sw_hand) {
-            h.prev_valid = false;
-            h.fresh = false;
-            h.above = 0;
-            h.swinging = false;
-        }
-        sw_armed_key = 0;
-        sw_armed_melee = false;
-        sw_armed_tech_left = false;
-        sw_fire_frames = sw_gap_frames = 0;
-        ch_holding = ch_done = false;
-        ch_above[0] = ch_above[1] = 0;
-        ch_ours = ch_was_charging = false;
+        GoNeutral(kbd_modal);
         if (kbd_modal) {
             // The keyboard's own control keys are the only synthesized
             // keys this frame.
@@ -1532,13 +1607,8 @@ inline void OnFrame(bool gameplay_drives) {
     const bool cast_swing_mode = vrmod::config.cast_swing &&
                                  gameplay_drives && !combat_free && !sw_dead;
 
-    // Menu mode = a non-gameplay screen, the game's UI focus, a modal
-    // prompt, or the shrunken-viewport latch (a fallback for moments the
-    // focus chain is unreadable; it only sees the field menu).
-    const bool menu_mode =
-        !gameplay_drives || GameUiFocused() || GameModalPrompt() ||
-        stereo::menu_viewport_active;
-    diag::ui_focused = menu_mode;  // the menu-routing trace counts these frames
+    const bool menu_mode = MenuMode(gameplay_drives);
+    tick_input = TickInput();
 
     // The spell wheel's choice fires on a bare swing (armed below), only
     // while the game would take it (wheel::ChoiceCastableNow: learned, TP,
@@ -1706,10 +1776,17 @@ inline void OnFrame(bool gameplay_drives) {
         ((rt_field && !lt_field) ||
          (lt_field && !rt_field &&
           (!lt_spent || PaletteArrowSafe(K_LEFT, ctrl_swap))))) {
-        if (trig_settle > 0)
+        const BYTE single = rt_field ? K_DOWN : K_LEFT;
+        if (trig_settle > 0) {
             trig_settle--;                 // chord-forming window: no output
-        else
-            trig_active = rt_field ? K_DOWN : K_LEFT;
+            if (trig_settle == 0)
+                tick_input.settled_trigger = single;
+        } else {
+            // The other trigger was let go in the tick this one came, its
+            // window already over: this one is active at once.
+            trig_active = single;
+            trig_settle = TRIG_CHORD_SETTLE;
+        }
     } else {
         trig_settle = TRIG_CHORD_SETTLE;   // re-arm for the next fresh press
     }
@@ -1726,12 +1803,8 @@ inline void OnFrame(bool gameplay_drives) {
         // (a context action or an item) - re-checked every frame, so
         // aiming at an NPC mid-hold interacts at once. Tech slots arm
         // under cast_swing_mode (any weapon, any chord).
-        const bool arm_eligible =
-            swing_mode && (vrmod::config.swing_attack == 1 ||
-                           trig_active == K_DOWN);
-        if ((arm_eligible || cast_swing_mode) &&
-            PaletteArrowArms(trig_active, ctrl_swap, arm_eligible,
-                             cast_swing_mode)) {
+        const bool arm_eligible = TriggerSwings(trig_active);
+        if (TriggerArms(trig_active, ctrl_swap)) {
             sw_armed_key = trig_active;    // the swing executes it
             // A melee chord unless the slot holds a tech.
             sw_armed_melee =
@@ -1760,29 +1833,18 @@ inline void OnFrame(bool gameplay_drives) {
     }
 
     // Hotkey-bar arming (HotkeyPress): a pending hotkey is the armed key
-    // while no chord is armed. It lives only while its chord is held,
-    // and drops on a menu, takeover loss, the timeout or its swing.
-    if (hk_armed_key != 0) {
-        const double armed_s = trig_qpf > 0
-            ? double(tq.QuadPart - hk_armed_qpc) / double(trig_qpf) : 0.0;
-        const bool held = bindings::ActionHeld(hk_armed_action);
-        if (!held || menu_mode || !gameplay_drives ||
-            armed_s > vrmod::config.hotkey_arm_timeout_s) {
-            diag::Log("hotkeyarm: DISARMED key 0x%02X (%s)", hk_armed_key,
-                      !held ? "released" : menu_mode ? "menu"
-                            : !gameplay_drives ? "takeover off" : "timeout");
-            hk_armed_key = 0;
-        } else if (sw_armed_key == 0) {
-            sw_armed_key = hk_armed_key;
-            sw_armed_tech_left = hk_armed_left;
-        }
+    // while no chord is armed, until HotkeyExpire or its swing.
+    HotkeyExpire(menu_mode, gameplay_drives, tq.QuadPart);
+    if (hk_armed_key != 0 && sw_armed_key == 0) {
+        sw_armed_key = hk_armed_key;
+        sw_armed_tech_left = hk_armed_left;
     }
     // Our charged heavy/special: nothing arms the detector in mode 2, so
     // arm it stamp-only - the stamp releases the charge and lands the
     // held strikes, and no key is pressed.
-    if (sw_armed_key == 0 && swing_mode &&
-        ((ch_ours && ch_was_charging) ||
-         (wp_ours_paced && wp_variant != 0))) {
+    const bool stamp_arms = swing_mode && ((ch_ours && ch_was_charging) ||
+                                           (wp_ours_paced && wp_variant != 0));
+    if (sw_armed_key == 0 && stamp_arms) {
         sw_armed_key = SW_KEY_STAMP;
         sw_armed_melee = true;
     }
@@ -1828,7 +1890,7 @@ inline void OnFrame(bool gameplay_drives) {
             block = "a hotkey chord is held";
         else if (wheelinput::ButtonHeld() || wheelinput::Open())
             block = "the wheel's button is held";
-        else if (sw_fire_frames > 0 || sw_gap_frames > 0)
+        else if (sw_fire_ticks > 0 || sw_gap_ticks > 0)
             block = "the last swing's press is in flight";
         else if (ch_was_charging)
             block = "a heavy or special attack is charging";
@@ -1847,37 +1909,44 @@ inline void OnFrame(bool gameplay_drives) {
     // Swing detection and the synthesized press. A menu opening or the
     // takeover stopping drops the press (palette keys navigate menus).
     SwingDetect(left_mode);
+    bool spent = false;  // the swing used up a one-time arming
     if (hk_armed_key != 0 && sw_fire_key == hk_armed_key &&
         sw_fire_qpc != hk_seen_fire_qpc) {
         hk_seen_fire_qpc = sw_fire_qpc;  // the swing fired it
         hk_fired_key = hk_armed_key;
         hk_fired_tick = GameTicks();
         hk_armed_key = 0;
+        spent = true;
     }
     if (sw_fire_key == SW_KEY_WHEEL && sw_fire_qpc != wheel_seen_fire_qpc) {
         wheel_seen_fire_qpc = sw_fire_qpc;  // the bare swing fired the wheel
         wheelinput::PostSwingFire(sw_fire_hand);
+        spent = true;
     }
+    // With nothing armed now, whatever arms next starts its own count of
+    // fast samples.
+    if (spent && !stamp_arms)
+        sw_hand[0].above = sw_hand[1].above = 0;
     if (menu_mode || !gameplay_drives)
-        sw_fire_frames = 0;
+        sw_fire_ticks = 0;
     // A swing that releases a held strike must not press (SwingHoldSpend).
-    if (sw_fire_frames > 0 && sw_fire_key == K_DOWN && SwingHoldWaiting() &&
+    if (sw_fire_ticks > 0 && sw_fire_key == K_DOWN && SwingHoldWaiting() &&
         SwingPending()) {
         diag::Log("swinghold: press suppressed (the %s lands the held "
                   "strike)", SwingHandName());
-        sw_fire_frames = 0;
-        sw_gap_frames = 2;
+        sw_fire_ticks = 0;
+        sw_gap_ticks = SW_GAP_TICKS;
     }
-    if (sw_fire_frames > 0) {
-        sw_fire_frames--;
+    if (sw_fire_ticks > 0) {
+        sw_fire_ticks--;
         if (sw_fire_key != SW_KEY_STAMP && sw_fire_key != SW_KEY_WHEEL)
             add(sw_fire_key);
         if (sw_fire_key == K_LEFT || sw_fire_key == K_RIGHT)
             chord_press_qpc = tq.QuadPart;  // ChargeHold's "ours" stamp
-        if (sw_fire_frames == 0)
-            sw_gap_frames = 2;             // guarantee >= 1 tick released
-    } else if (sw_gap_frames > 0) {
-        sw_gap_frames--;
+        if (sw_fire_ticks == 0)
+            sw_gap_ticks = SW_GAP_TICKS;
+    } else if (sw_gap_ticks > 0) {
+        sw_gap_ticks--;
     }
 
     // Hold a charging heavy/special until the swing (after SwingSample,
@@ -1899,9 +1968,7 @@ inline void OnFrame(bool gameplay_drives) {
     // With the Quick Menu up (our own latch), X stays the turn; its
     // chord pressed again cycles the tabs. Y is still Up/Down.
     const bool quick_menu = menu_mode && bindings::quick_menu_open;
-    const bool turn_ok = (!menu_mode || quick_menu) &&
-                         !bindings::StickIsSelector(held_mods) &&
-                         !wheelinput::OwnsStick();
+    const bool turn_ok = StickTurns(menu_mode, held_mods);
     const float rx = turn_ok ? DeadzoneCurve(cs.stick_x[1], dz) : 0.0f;
     const float rxr = cs.stick_x[1];
     const float ry = cs.stick_y[1];
@@ -1916,6 +1983,9 @@ inline void OnFrame(bool gameplay_drives) {
     const bool snap_mode =
         vrmod::config.stick_locomotion && vrmod::config.snap_turn_deg > 0.0f;
     SnapTurnPoll(snap_mode, turn_ok, !menu_mode, rxr, ry, side_sign, tq.QuadPart);
+    tick_input.held_mods = held_mods;
+    tick_input.snap_on = snap_mode;
+    tick_input.side_sign = side_sign;
 
     if (vrmod::config.stick_locomotion) {
         // Publish the raw stick state; the movement module's input
@@ -1978,12 +2048,64 @@ inline void OnFrame(bool gameplay_drives) {
                 ctrl = true;
             }
         }
-        if (arrows == 1 && !ctrl)
+        if (arrows == 1 && !ctrl) {
+            tick_input.pushed_arrow = arrow;
             PaletteCalibrate(arrow);
+        }
     }
 
 
     PushKeys(keys, n);
+    tick_input.live = true;
+}
+
+// Called from Present after the game's update, before the frame is submitted
+// and new controller state is fetched: what must answer the update at once,
+// for this frame's picture (the keyboard panel, the wheel, a hotkey's
+// highlight, the swing indicator, which reads the state left here) or for the
+// attack clock and the charge countdown. The controllers are as OnFrame saw
+// them, so no press or swing is new, and no key is pushed.
+inline void AfterUpdate(bool gameplay_drives) {
+    vrkeyboard::Detect();
+    vrmod::ControllerState cs;
+    if (!vrmod::config.controllers || !vrmod::Get()->GetControllerState(cs))
+        return;
+    if (vrkeyboard::Active()) {
+        if (tick_input.live) {  // the panel opened on this update
+            GoNeutral(true);
+            vrkeyboard::Point(cs);
+        }
+        vrkeyboard::Refresh();
+        return;
+    }
+    if (!tick_input.live)
+        return;
+    const bool menu_mode = MenuMode(gameplay_drives);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    wheelinput::Tick(cs, menu_mode, gameplay_drives);  // the hold may have run out
+    if (wheelinput::Open()) {  // the triggers are the wheel's, as in OnFrame
+        rtrig_dropped = rtrig_dropped || prev_rtrig;
+        ltrig_dropped = ltrig_dropped || prev_ltrig;
+    }
+    HotkeyExpire(menu_mode, gameplay_drives, now.QuadPart);
+    // A single trigger's settle window is over: it is the active chord now,
+    // and the next OnFrame, if it is still held, arms or presses it.
+    if (tick_input.settled_trigger != 0 && !menu_mode && !wheelinput::Open()) {
+        trig_active = tick_input.settled_trigger;
+        if (!bindings::ctrl_held && !TriggerArms(trig_active, false))
+            tick_input.pushed_arrow = trig_active;
+    }
+    for (HandSwing& h : sw_hand)
+        h.fresh = false;  // OnFrame's sample is spent
+    ChargeHold(gameplay_drives);
+    SwingWarp(gameplay_drives);
+    SnapTurnPoll(tick_input.snap_on, StickTurns(menu_mode, tick_input.held_mods), !menu_mode,
+                 cs.stick_x[1], cs.stick_y[1], tick_input.side_sign,
+                 now.QuadPart);  // a held push may repeat
+    // Again on the pad record the update just filled.
+    if (tick_input.pushed_arrow != 0 && gameplay_drives && !menu_mode)
+        PaletteCalibrate(tick_input.pushed_arrow);
 }
 
 }  // namespace controller

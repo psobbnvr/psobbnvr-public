@@ -13,7 +13,7 @@
 // under its own world matrix, set from the same character-model site as
 // the body root (0x844AFD; two matrices per character there - root at the
 // feet, head ~16 units up). partmap fingerprints the head matrix and
-// feeds its height here once per BeginScene pass. The head animates, so
+// feeds its height here once per game tick. The head animates, so
 // the capture is a frozen STANDING height: the median of recent samples,
 // taken when gamecam's spawn settle window ends and kept across anchor
 // resets until the next capture. It is used only while the proportions
@@ -482,8 +482,8 @@ inline void OnAnchorReset() {
     capture_pending = false;
 }
 
-// Once per BeginScene pass (from partmap::OnFrame): pushes the last
-// pass's sample into the ring and services the developer tools' requests.
+// Once per game tick (from partmap::OnFrame): pushes the last
+// tick's sample into the ring and services the developer tools' requests.
 // aim_dy_units =
 // the entity aim point's height above the feet (entity +0x78, logged for
 // comparison), or <= -999 when unreadable.

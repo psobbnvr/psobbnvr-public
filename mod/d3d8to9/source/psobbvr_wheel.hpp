@@ -52,7 +52,7 @@
 // needs no bank.
 //
 // A fire request lasts FIRE_TICKS dispatcher ticks and FIRE_FRAMES
-// presented frames, whichever ends first: the dispatcher is not called
+// game ticks, whichever ends first: the dispatcher is not called
 // during attacks and casts, and a request held through one would fire
 // late. A palette action fired by the dispatcher in the same tick drops
 // the request: a held palette button always wins.
@@ -63,9 +63,14 @@
 // update (0x7A6268 -> 0x817574 on the root task 0xACA2AC: the roll task,
 // the entity ticks with the dispatcher, the finalizer task) and the
 // device's BeginScene, EndScene and Present (0x83ADBC, 0x83ADDC,
-// 0x83AE04) one after another. Tick (from Present), the controller's
-// input (from BeginScene) and the detours therefore run on one thread and
-// never overlap, so plain variables are enough.
+// 0x83AE04) one after another. Tick, the controller's input (both from
+// BeginScene) and the detours therefore run on one thread and never
+// overlap, so plain variables are enough.
+//
+// "Frame" below is a game tick, counted at BeginScene. Presents would not
+// do: the game skips them on a skipped frame, and a client that generates
+// frames calls Present several times in one tick, which would keep a bank
+// from ever standing for two frames in a row.
 //
 // Every detour is inert - one or two compares around the original - while
 // [wheel] enabled is 0 or nothing is armed. All four are installed even
@@ -195,7 +200,7 @@ constexpr uint32_t TRAP_PARAM_BASE = 13;  // item params 13..16 = trap types 0..
 constexpr int RETICLE_COLOUR_SLOT = 4;
 
 constexpr int FIRE_TICKS = 8;   // dispatcher ticks a fire request waits
-constexpr int FIRE_FRAMES = 8;  // ...and presented frames
+constexpr int FIRE_FRAMES = 8;  // ...and game ticks
 
 // __fastcall stands in for the game's thiscall (edx unused); the stack
 // arguments are callee-cleaned in both.
@@ -256,7 +261,7 @@ struct RollInfo {
 };
 
 inline Entry choice;                     // Kind::None = nothing armed
-inline unsigned frame_serial = 0;        // presented frames (Tick)
+inline unsigned frame_serial = 0;        // game ticks (Tick)
 inline unsigned frames_since_change = 0; // since the choice last changed
 inline RollInfo roll;
 inline bool wrote_this_frame = false;    // the roll detour wrote the bank
@@ -333,7 +338,7 @@ inline bool castable_value = false;
 // Would the game take the armed choice now? A technique: learned, and the
 // gate passes (TP, not in a town or lobby, status). A trap: an android
 // with one left. Nothing armed or no local player = no. The controller
-// asks twice per presented frame, so the answer is kept for the frame
+// asks more than once per frame, so the answer is kept for the frame
 // (frame_serial), the choice and the entity; the gate's only side effect
 // is the static record buffer, and the roll calls it every frame anyway.
 // The game still decides at the fire: TP can drop in between.
@@ -479,8 +484,8 @@ inline void WatchCharacter() {
     identity_valid = true;
 }
 
-// A roll this frame or last (the per-frame order of the roll and Tick
-// does not matter then).
+// A roll this frame or last (the dispatcher may run before or after this
+// frame's roll).
 inline bool RollRecent(unsigned frame) { return frame + 1u >= frame_serial; }
 
 // Armed, and for a technique its bank has stood with outputs for a full
@@ -534,8 +539,8 @@ inline void RequestFire() {
               FireReady() ? "" : "; waiting for its bank");
 }
 
-// Once per presented frame, from Present (BeginScene, where the
-// controller runs, comes twice per frame).
+// Once per game tick, from BeginScene, after gamecam::Apply and before the
+// controller.
 inline void Tick() {
     frame_serial++;
     if (frames_since_change < 0x7FFFFFFFu)

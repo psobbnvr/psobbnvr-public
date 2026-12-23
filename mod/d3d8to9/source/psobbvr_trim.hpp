@@ -75,7 +75,7 @@ inline DWORD game_cullmode = 3;  // shadows the game's D3DRS_CULLMODE
 // dereferenced).
 inline const void* current_texture = nullptr;
 
-// BeginScene passes so far (two per game frame).
+// Game ticks so far.
 inline int frame_counter = 0;
 
 // Learned head textures (usually 4-6 per character, new ones each time a
@@ -86,7 +86,7 @@ inline int learned_seen[MAX_LEARNED] = {};  // frame_counter when last drawn in 
 inline int learned_count = 0;
 
 
-// A texture is learned only after this many consecutive frames in the
+// A texture is learned only after this many consecutive ticks in the
 // learn zone: the head is there every frame, while the mag, a swinging
 // weapon or an enemy in melee only pass through.
 constexpr int LEARN_STREAK = 30;
@@ -126,7 +126,7 @@ inline void Learn(const void* t) {
         for (int i = 1; i < learned_count; i++)
             if (learned_seen[i] < learned_seen[oldest])
                 oldest = i;
-        diag::Log("trim: set full, dropped texture %p (unseen for %d passes)",
+        diag::Log("trim: set full, dropped texture %p (unseen for %d ticks)",
                   learned[oldest], frame_counter - learned_seen[oldest]);
         RemoveLearned(oldest);
     }
@@ -259,9 +259,7 @@ inline bool SuppressNow() {
                 *slot = { current_texture, 0, 0 };
             }
             if (slot->last_frame != frame_counter) {
-                // Allows a stride of 2: BeginScene runs twice per game
-                // frame, so world draws land on every other count.
-                slot->streak = (slot->last_frame >= frame_counter - 2) ? slot->streak + 1 : 1;
+                slot->streak = (slot->last_frame >= frame_counter - 1) ? slot->streak + 1 : 1;
                 slot->last_frame = frame_counter;
                 if (slot->streak >= LEARN_STREAK) {
                     Learn(current_texture);

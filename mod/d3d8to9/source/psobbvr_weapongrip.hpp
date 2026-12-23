@@ -43,6 +43,9 @@
 #include "psobbvr_gunseat_core.hpp"
 #include "psobbvr_log.hpp"
 #include "psobbvr_probe.hpp"
+#include "psobbvr_shadowmap.hpp"
+#include "psobbvr_smoothcam.hpp"
+#include "psobbvr_trailcurve.hpp"
 #include "psobbvr_vr.hpp"
 #include "psobbvr_weaponsnap.hpp"
 
@@ -215,8 +218,13 @@ constexpr uintptr_t TRAIL_ADD = 0x005E9CB8;
 constexpr uintptr_t TRAIL_SLOT_SAMPLE = 0x005E6254;
 constexpr uintptr_t WEAPON_TRAIL_SLOT_FIRST = 0x1B0;
 constexpr int WEAPON_TRAIL_SLOT_COUNT = 4;
-// Trail object (ctor 0x5E9A70): +0x1C vertex buffer, +0x20 vertex count
-// (the add 0x5E9CB8 smooths from the newest pair while it is nonzero).
+// Trail object (ctor 0x5E9A70): +0x1C vertex buffer (0x200 bytes, from a
+// pool), +0x20 vertex count (the add 0x5E9CB8 smooths from the newest pair
+// while it is nonzero). A vertex is x, y, z, colour; a sample is a pair,
+// the newest first, its second point before its first (0x5E9F4C). The fade
+// 0x5E9C38 runs once a tick, before the draw, and ends the ribbon at the
+// first pair whose alpha reached zero.
+constexpr uintptr_t TRAIL_VERTICES_OFFSET = 0x1C;
 constexpr uintptr_t TRAIL_VERTEX_COUNT_OFFSET = 0x20;
 constexpr uintptr_t WEAPON_OWNER_OFFSET = 0xF8;          // the owner entity
 constexpr uintptr_t ENTITY_ACTION_MASK_OFFSET = 0x328;
@@ -301,11 +309,14 @@ inline bool ArrayBoneWorld(int i, D3DMATRIX& out) {
         return false;
     const uintptr_t bones = *reinterpret_cast<const uintptr_t*>(entity + ENTITY_BONES_OFFSET);
     const uintptr_t m = bones + (uintptr_t)i * 64;
+    // Bones are relative to the view the body was posed under: the scene's,
+    // or the light's while the shadow map is drawn.
+    const uintptr_t root = shadowmap::PassOpen() ? shadowmap::INVERSE_VIEW_ADDR : GLOBAL_ROOT_MATRIX;
     if (bones == 0 || i < 0 || !diag::Accessible(m, 64, false) ||
-        !diag::Accessible(GLOBAL_ROOT_MATRIX, 64, false))
+        !diag::Accessible(root, 64, false))
         return false;
     out = vrmod::Multiply(*reinterpret_cast<const D3DMATRIX*>(m),
-                          *reinterpret_cast<const D3DMATRIX*>(GLOBAL_ROOT_MATRIX));
+                          *reinterpret_cast<const D3DMATRIX*>(root));
     return true;
 }
 // Rigid delta between two world matrices: translation distance and the
@@ -600,8 +611,17 @@ struct TrailSlot {
     int hand = -1;                      // the hand of the last sample
     unsigned jumps = 0;                 // gamecam::view_jumps at the last sample
     bool on = false;                    // fast enough: samples are kept
+    bool new_tick = false;              // the last sample was its tick's first
+    float hand_step = -1.0f;            // the hand's own motion since the tick before (m; -1 = not known)
+    trailcurve::Walk walk;              // the character's walk, for the ribbon's bend
+    unsigned walk_tick = 0;             // trail_ticks at its last step
+    int fresh = 0;                      // pairs added to the ribbon in tick fresh_tick
+    unsigned fresh_tick = 0;
 };
 inline TrailSlot trail_slots[WEAPON_TRAIL_SLOT_COUNT];
+// The slot whose ribbon is being drawn, when it has pairs of this tick; or -1.
+inline int trail_drawn = -1;
+inline unsigned trail_ticks = 0;            // game ticks, counted in OnFrame
 inline LONGLONG trail_qpf = 0;
 // The weapon's shape follows the attack state (PairReshapes), so its trail
 // is not sampled outside attacks. Set per pass in OnFrame.
@@ -609,9 +629,9 @@ inline bool trail_reshapes = false;
 inline bool trail_logged = false;       // first kept sample logged (per weapon)
 inline int trail_kept = 0;              // samples kept / dropped this pass
 inline int trail_dropped = 0;           // (totals: diag::trail_*)
-// Hand-bone stash keep-alive: passes since a held-weapon bracket last
-// fired - see the validity block in OnFrame.
-inline int passes_since_bracket = 100;
+// Hand-bone stash keep-alive: game ticks since a held-weapon bracket last
+// drew (0 = in the tick just drawn) - see the validity block in OnFrame.
+inline int ticks_since_bracket = 100;
 
 // True while draws belong to the re-seated weapon: the draw paths skip
 // head-trim suppression and body culling (a raised weapon can sit inside
@@ -1039,22 +1059,23 @@ inline bool WeaponsHiddenNow() {
     return floor == FLOOR_TOWN || floor == FLOOR_LOBBY;
 }
 
-// Whether IK arms pose the hands, as of their last pass (written by ikarms,
-// which runs after this file's OnFrame).
+// Whether IK arms pose the hands this tick (ikarms::Active, set before this
+// file's OnFrame; ikarms includes this file).
 inline bool ik_poses_hands = false;
 // Decided once per pass (OnFrame): the held melee weapon is drawn on the
 // controller's line this pass.
 inline bool melee_on_line = false;
-// Passes since an off-hand weapon half was last drawn on the left grip frame,
-// by either path, and whether one was this pass.
+// Game ticks since an off-hand weapon half was last drawn on the left grip
+// frame, by either path (0 = in the tick just drawn), and whether one was
+// this tick.
 inline bool left_weapon_drew = false;
-inline int passes_since_left_weapon = 100;
-// Passes the left hand stays on an off-hand half that is not being drawn.
-// The game does not draw a newly equipped weapon for 37 passes, so this is
+inline int ticks_since_left_weapon = 100;
+// Ticks the left hand stays on an off-hand half that is not being drawn.
+// The game does not draw a newly equipped weapon for 18 ticks, so this is
 // longer: a twin changed for another twin keeps the left hand where it is. A
 // twin changed for a one-handed weapon leaves the empty left hand turned for
 // this long.
-constexpr int MELEE_LEFT_UNDRAWN_PASSES = 45;
+constexpr int MELEE_LEFT_UNDRAWN_TICKS = 22;
 
 // The held melee weapon's seat on the reference hand's channel, without a
 // class trim: where it sits from the grip frame once the hand is moved onto
@@ -1102,8 +1123,8 @@ inline const char* MeleeHandStaysWhy(int side) {
         return why != nullptr ? why : "not on the line this pass";
     }
     if (side == 0)
-        return passes_since_left_weapon <= MELEE_LEFT_UNDRAWN_PASSES ? nullptr
-                                                                    : "no weapon half drawn in this hand";
+        return ticks_since_left_weapon <= MELEE_LEFT_UNDRAWN_TICKS ? nullptr
+                                                                  : "no weapon half drawn in this hand";
     return seat_on_fist ? "the weapon is held off the hand bone" : nullptr;
 }
 inline bool MeleeHandMoves(int side) {
@@ -1146,13 +1167,13 @@ inline bool GunSeatMatrix(uint8_t kind, const eyeheight::ChannelSeat& channel, f
 // The gun seat's offsets in use (gunseat::Amounts); starts at the defaults.
 inline gunseat::Amounts gun_seat_amounts = {gunseat::kSlideDefaultCm, 0.0, 0.0, 0.0, 0.0};
 
-// Passes since an off-hand half was last re-seated onto the left grip, and
-// whether one was this pass (SubstituteWorld). The world draws on alternating
-// passes, so a gap of 3 still counts as drawn.
+// Game ticks since an off-hand half was last re-seated onto the left grip (0 =
+// in the tick just drawn), and whether one was this tick (SubstituteWorld). One
+// tick without it still counts as drawn.
 inline bool left_half_drew = false;
-inline int passes_since_left_half = 100;
+inline int ticks_since_left_half = 100;
 inline bool LeftHalfDrawn() {
-    return passes_since_left_half <= 3;
+    return ticks_since_left_half <= 1;
 }
 
 // What the gun seat does to one hand this pass (side: 0 left, 1 right).
@@ -1164,8 +1185,8 @@ struct HeldSeat {
     bool Moves() const { return why == gunseat::Why::Moves; }
 };
 
-// The held gun in one hand's grip frame, the one place the IK wrist target,
-// the fist closing and the hand fit all take it from: with [vr] gun_seat 1 and
+// The held gun in one hand's grip frame, the one place the IK wrist target
+// and the hand fit both take it from: with [vr] gun_seat 1 and
 // IK arms posing the hand, a gun with a handle line (gunseat::LineKind on its
 // item code) is held on the gun seat, and the hand is moved onto it
 // (gunseat::Place). The right hand whenever such a gun is held, the left only
@@ -1401,17 +1422,22 @@ inline bool BracketOpen(void* self, const char* which, bool left,
     if (bracket_open)
         return false;
     bracket_open = true;
+    smoothcam::own_scopes++;
     bracket_is_left = left;
     bracket_learns = learns;
     bracket_fired = true;
     part_index = 0;
     bracket_split_seen = false;
-    weaponsnap::OnBracket(left);
+    // The shadow map draws the weapon first; the snapshot is of the scene's.
+    if (!shadowmap::PassOpen())
+        weaponsnap::OnBracket(left);
     return true;
 }
 
 inline void BracketClose() {
     bracket_open = false;
+    smoothcam::own_scopes--;
+    smoothcam::hand = -1;
     // Twin-split learning, once per completed funnel bracket (composite
     // brackets split per bracket instead).
     if (!bracket_learns || !vrmod::config.twin_split || !current_twin_funnel ||
@@ -1558,16 +1584,6 @@ inline void __fastcall HookCompDraw(void* self, void* edx) {
         BracketClose();
 }
 
-// The trail render: the local weapon's trails are hidden while the re-seat
-// drives and trails are off (the game's ribbon follows the hidden arm).
-inline void __fastcall HookTrailRender(void* self, void* edx) {
-    if (!vrmod::config.weapon_trail && have_grip && TrailSlotOf(self) >= 0) {
-        trails_suppressed++;
-        return;
-    }
-    original_trail_render(self, edx);
-}
-
 inline void TransformPoint(const float p[3], const D3DMATRIX& m, float out[3]) {
     out[0] = p[0] * m._11 + p[1] * m._21 + p[2] * m._31 + m._41;
     out[1] = p[0] * m._12 + p[1] * m._22 + p[2] * m._32 + m._42;
@@ -1577,6 +1593,54 @@ inline void TransformPoint(const float p[3], const D3DMATRIX& m, float out[3]) {
 inline float Distance3(const float a[3], const float b[3]) {
     const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
     return sqrtf(dx * dx + dy * dy + dz * dz);
+}
+
+// The trail render: the local weapon's trails are hidden while the re-seat
+// drives and trails are off (the game's ribbon follows the hidden arm).
+inline void __fastcall HookTrailRender(void* self, void* edx) {
+    if (!vrmod::config.weapon_trail && have_grip && TrailSlotOf(self) >= 0) {
+        trails_suppressed++;
+        return;
+    }
+    const int slot = TrailSlotOf(self);
+    const smoothcam::OwnScope own(slot >= 0);
+    const smoothcam::HandScope loose(-1);  // its pairs move one by one (TrailInPicture)
+    trail_drawn = slot >= 0 && trail_slots[slot].fresh_tick == trail_ticks && trail_slots[slot].fresh > 0
+                      ? slot : -1;
+    original_trail_render(self, edx);
+    trail_drawn = -1;
+}
+
+// Smooth camera: the ribbon being drawn, for the picture being drawn. The pairs
+// from before this update stay where they are; the blade's newest pair goes
+// where that picture has the blade, and those between go part of the way.
+inline const void* TrailInPicture(const void* data, UINT vertices, UINT stride) {
+    constexpr int N = trailcurve::VERTEX_FLOATS;
+    static float moved[trailcurve::MAX_VERTICES * N];
+    const TrailSlot& s = trail_slots[trail_drawn];
+    if (s.hand < 0 || !smoothcam::hand_moves[s.hand] || stride != N * sizeof(float) ||
+        vertices < 2 || vertices > (UINT)trailcurve::MAX_VERTICES)
+        return data;
+    const D3DMATRIX& m = smoothcam::moved[s.hand][smoothcam::picture];
+    memcpy(moved, data, size_t(vertices) * stride);
+    const float* const from = static_cast<const float*>(data);
+    const int count = (int)vertices, first_old = 2 * s.fresh;
+    for (int end = 0; end < 2; end++) {  // a pair's two points
+        const float* const newest = from + end * N;
+        const int old = (first_old + end < count ? first_old : count - 2) + end;
+        const float way = Distance3(newest, from + old * N);
+        for (int i = end; i < first_old && i < count; i += 2) {
+            const float* const p = from + i * N;
+            float share = way > 0.001f ? 1.0f - Distance3(newest, p) / way : 1.0f;
+            if (share < 0.0f)
+                share = 0.0f;
+            float at[3];
+            TransformPoint(p, m, at);
+            for (int c = 0; c < 3; c++)
+                moved[i * N + c] = p[c] + (at[c] - p[c]) * share;
+        }
+    }
+    return moved;
 }
 
 // Whether this slot's blade moves fast enough for a trail: starts at
@@ -1606,26 +1670,37 @@ inline bool TrailFast(int slot, const float wa[3], const float wb[3], float& spe
     speed = 0.0f;
     if (s.prev_valid) {
         const double dt = double(qpc.QuadPart - s.prev_qpc) / double(trail_qpf);
-        if (dt < 0.005)
+        if (dt < 0.005) {
+            s.new_tick = false;
             return s.on;  // a second sample in the same tick
+        }
+        s.hand_step = -1.0f;
         if (dt < 0.25) {
             const float da = Distance3(ra, s.prev[0]);
             const float db = Distance3(rb, s.prev[1]);
             const float wda = Distance3(ma, s.prev_world[0]);
             const float wdb = Distance3(mb, s.prev_world[1]);
-            const float hand = (float)((da > db ? da : db) / dt);
+            s.hand_step = da > db ? da : db;
+            const float hand = (float)(s.hand_step / dt);
             const float world = (float)((wda > wdb ? wda : wdb) / dt);
             diag::trail_speed_hand = hand;
             diag::trail_speed_world = world;
             speed =vrmod::config.weapon_trail_moving ? world : hand;
             const float start = vrmod::config.weapon_trail_speed;
-            s.on = s.on ? speed >= start * TRAIL_STOP_RATIO : speed >= start;
+            const float stop = start * TRAIL_STOP_RATIO;
+            // A ribbon still drawing in after the walk slowed or ended
+            // (psobbvr_trailcurve.hpp) keeps its samples until it is short.
+            const bool drawing_in = trailcurve::enabled && vrmod::config.weapon_trail_moving &&
+                                    s.walk.pace / ws / trailcurve::TICK_S >= stop;
+            s.on = s.on ? speed >= stop || drawing_in : speed >= start;
         } else {
             s.on = false;
         }
     } else {
         s.on = false;
+        s.hand_step = -1.0f;
     }
+    s.new_tick = true;
     for (int i = 0; i < 3; i++) {
         s.prev[0][i] = ra[i];
         s.prev[1][i] = rb[i];
@@ -1635,6 +1710,51 @@ inline bool TrailFast(int slot, const float wa[3], const float wb[3], float& spe
     s.prev_qpc = qpc.QuadPart;
     s.prev_valid = true;
     return s.on;
+}
+
+// The owner is in one of the attack states (its real action mask, not the
+// forced bit).
+inline bool OwnerAttacking() {
+    return trail_mask == nullptr &&
+           diag::Accessible(current_owner + ENTITY_ACTION_MASK_OFFSET, 4, false) &&
+           (*reinterpret_cast<const uint32_t*>(current_owner + ENTITY_ACTION_MASK_OFFSET) &
+            ACTION_MASK_ATTACKING) != 0;
+}
+
+// Before a tick's first sample goes in: moves the ribbon's older pairs so
+// that it bends evenly while the character walks in a curve
+// (psobbvr_trailcurve.hpp). An attack moves the character itself, and its
+// ribbon stays the game's.
+inline void BendTrail(TrailSlot& s, void* trail, const float wb[3]) {
+    if (!s.new_tick)
+        return;
+    const unsigned since = trail_ticks - s.walk_tick;
+    const int ticks = since < 1 ? 1 : since > 100 ? 100 : (int)since;
+    s.walk_tick = trail_ticks;
+    if (!trailcurve::enabled || !vrmod::config.weapon_trail_moving || current_owner == 0 ||
+        !gamecam::prev_feet_valid || OwnerAttacking()) {
+        trailcurve::Forget(s.walk);
+        return;
+    }
+    // The feet the view, and with it the blade, was placed on before this
+    // tick's update moved the character: its own position is a step ahead
+    // here, and in a curve that step points another way.
+    const float feet[2] = {gamecam::prev_feet[0], gamecam::prev_feet[2]};
+    float move[2];
+    const bool bend = trailcurve::Follow(s.walk, feet, s.hand_step, ticks, move);
+    const uintptr_t t = reinterpret_cast<uintptr_t>(trail);
+    if (!diag::Accessible(t + TRAIL_VERTICES_OFFSET, 8, false))
+        return;
+    float* const ribbon = *reinterpret_cast<float* const*>(t + TRAIL_VERTICES_OFFSET);
+    const int vertices = *reinterpret_cast<const int*>(t + TRAIL_VERTEX_COUNT_OFFSET);
+    if (ribbon == nullptr || vertices < 2 || vertices > trailcurve::MAX_VERTICES ||
+        !diag::Accessible(reinterpret_cast<uintptr_t>(ribbon),
+                          vertices * trailcurve::VERTEX_FLOATS * sizeof(float), true) ||
+        !trailcurve::Ours(s.walk, ribbon, vertices))
+        return;
+    if (!bend)
+        return;
+    trailcurve::Move(s.walk, ribbon, vertices, move);
 }
 
 
@@ -1665,6 +1785,7 @@ inline void __fastcall HookTrailAdd(void* self, void* edx, float* a, float* b) {
     if (ts.prev_valid && (ts.hand != trail_map_hand || view_jumped)) {
         ts.prev_valid = false;
         ts.on = false;
+        trailcurve::Forget(ts.walk);
         const uintptr_t t = reinterpret_cast<uintptr_t>(self);
         if (diag::Accessible(t + TRAIL_VERTEX_COUNT_OFFSET, 4, true))
             *reinterpret_cast<int*>(t + TRAIL_VERTEX_COUNT_OFFSET) = 0;
@@ -1674,7 +1795,9 @@ inline void __fastcall HookTrailAdd(void* self, void* edx, float* a, float* b) {
     TransformPoint(a, trail_map, wa);
     TransformPoint(b, trail_map, wb);
     float speed = 0.0f;
-    if (!TrailFast(slot, wa, wb, speed)) {
+    const bool fast = TrailFast(slot, wa, wb, speed);
+    BendTrail(ts, self, wb);
+    if (!fast) {
         trail_dropped++;
         return;
     }
@@ -1684,7 +1807,15 @@ inline void __fastcall HookTrailAdd(void* self, void* edx, float* a, float* b) {
         diag::Log("weapontrail: first trail sample kept (weapon %p slot %d, %s hand, %.2f m/s)",
                   current_weapon, slot, trail_map_hand == 0 ? "left" : "right", speed);
     }
+    if (ts.fresh_tick != trail_ticks) {
+        ts.fresh_tick = trail_ticks;
+        ts.fresh = 0;
+    }
+    // The add puts a pair between the newest and this one, when there is one.
+    const uintptr_t count = reinterpret_cast<uintptr_t>(self) + TRAIL_VERTEX_COUNT_OFFSET;
+    ts.fresh += diag::Accessible(count, 4, false) && *reinterpret_cast<const int*>(count) > 0 ? 2 : 1;
     original_trail_add(self, edx, wa, wb);
+    trailcurve::Added(ts.walk, wa, wb);
 }
 
 // The per-slot sample helper the class draw overrides call: the forced
@@ -1847,8 +1978,9 @@ inline bool SubstituteWorld(const D3DMATRIX& in, D3DMATRIX& out, bool boxed) {
         }
     }
     const int split = BracketSplit();
-    weaponsnap::NoteMatrix(in, i, bracket_is_left, split, root_inv,
-                           bracket_is_left ? left_on_fist : seat_on_fist, boxed);
+    if (!shadowmap::PassOpen())
+        weaponsnap::NoteMatrix(in, i, bracket_is_left, split, root_inv,
+                               bracket_is_left ? left_on_fist : seat_on_fist, boxed);
     // Boxed radar/menu passes use their own camera and keep the game's
     // matrices.
     if (boxed)
@@ -1906,8 +2038,9 @@ inline bool SubstituteWorld(const D3DMATRIX& in, D3DMATRIX& out, bool boxed) {
     return true;
 }
 
-// Once per BeginScene pass, after gamecam::Apply (pose + anchor fresh).
+// Once per game tick, after gamecam::Apply (pose + anchor fresh).
 inline void OnFrame() {
+    trail_ticks++;
     bracket_open = false;
     part_index = 0;
     bracket_fired_last_pass = bracket_fired;
@@ -1990,12 +2123,12 @@ inline void OnFrame() {
         seat_on_fist = false;
         draws_left_half = false;
         left_half_drew = false;
-        passes_since_left_half = 100;
-        // passes_since_left_weapon runs on: a twin changed for another twin
+        ticks_since_left_half = 100;
+        // ticks_since_left_weapon runs on: a twin changed for another twin
         // keeps the left hand on its half through the change. A weapon with
         // no off-hand half lets the left hand go at once.
         if (!MayDrawLeftHalf())
-            passes_since_left_weapon = 100;
+            ticks_since_left_weapon = 100;
         left_weapon_drew = false;
         for (TrailSlot& s : trail_slots)
             s = TrailSlot();
@@ -2029,28 +2162,28 @@ inline void OnFrame() {
     }
 
     // The hand-bone stash stays valid only while brackets keep drawing
-    // (setting matrices, not just opening - see bracket_drew). The world
-    // draws on alternating passes, so a 3-pass gap is allowed; longer
-    // (unequip, menus, warps, towns) invalidates it.
+    // (setting matrices, not just opening - see bracket_drew). One tick
+    // without one is allowed; longer (unequip, menus, warps, towns)
+    // invalidates it.
     if (bracket_drew_last_pass) {
-        passes_since_bracket = 0;
-    } else if (passes_since_bracket < 100) {
-        passes_since_bracket++;
+        ticks_since_bracket = 0;
+    } else if (ticks_since_bracket < 100) {
+        ticks_since_bracket++;
     }
     // The same for an off-hand half on the left grip (the gun seat's left hand).
     if (left_half_drew)
-        passes_since_left_half = 0;
-    else if (passes_since_left_half < 100)
-        passes_since_left_half++;
+        ticks_since_left_half = 0;
+    else if (ticks_since_left_half < 100)
+        ticks_since_left_half++;
     left_half_drew = false;
     // And for an off-hand half on the left grip frame by either path (the
     // melee weapon's left hand).
     if (left_weapon_drew)
-        passes_since_left_weapon = 0;
-    else if (passes_since_left_weapon < 100)
-        passes_since_left_weapon++;
+        ticks_since_left_weapon = 0;
+    else if (ticks_since_left_weapon < 100)
+        ticks_since_left_weapon++;
     left_weapon_drew = false;
-    if (current_weapon == nullptr || passes_since_bracket > 3) {
+    if (current_weapon == nullptr || ticks_since_bracket > 1) {
         vrmod::have_hand_bone_right = false;
         vrmod::have_hand_bone_left = false;
     }

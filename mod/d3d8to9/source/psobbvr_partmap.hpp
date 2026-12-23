@@ -3,9 +3,8 @@
 // Character-part census, arm hide, hand-band classifier and controller
 // hand markers.
 //
-// Part census (developer build; two BeginScene
-// passes per tick): logs every world-space draw whose world matrix (or,
-// for user-pointer draws, whose first transformed vertex) is within
+// Part census (developer build): logs every world-space draw whose world
+// matrix (or, for user-pointer draws, whose first transformed vertex) is within
 // PART_RADIUS of the player's feet: call type, FVF, primitive counts,
 // stage-0 texture, world translation, the game's return address and the
 // local bounding box.
@@ -293,7 +292,7 @@ inline void HandBandObserve(const void* data, UINT stride, UINT verts) {
 }
 
 
-// Once per BeginScene pass (two per game tick).
+// Once per game tick.
 inline void OnFrame() {
     current_world_valid = false;
     body_run_open = false;
@@ -332,7 +331,7 @@ inline void OnFrame() {
         handband_bone_passes = 0;
         handband_max_index = 0;
         handband_drew_last_pass = false;
-        diag::Log("handband: armed for %d body-drawing passes (~2 per game tick while drawing; weapon must be equipped for bone distances)",
+        diag::Log("handband: armed for %d game ticks that draw the body (weapon must be equipped for bone distances)",
                   handband_passes);
     } else if (handband_passes > 0 && handband_drew_last_pass) {
         handband_passes--;

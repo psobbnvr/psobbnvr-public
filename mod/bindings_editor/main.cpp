@@ -1,14 +1,14 @@
 // PSOBB VR Options: replaces the stock option.exe, which cannot save on
 // modern systems (its resolution list is empty).
 //
-//   1. Controller bindings - psobbvr.ini [bindings], checked with the
+//   1. Game options - the GRAPHICCTRL / SOUNDCTRL blobs and save-account
+//      flag, written to HKCU\Software\psobbvr\PSOBB (the SonicTeam key
+//      with [registry] redirect=0). Read by the game at launch, in VR only.
+//   2. VR settings - selected psobbvr.ini keys, read by the mod at
+//      launch.
+//   3. Controller bindings - psobbvr.ini [bindings], checked with the
 //      mod's own parser (psobbvr_bindings_core.hpp). A running game
 //      reloads them within a second of Save.
-//   2. Game options - the GRAPHICCTRL / SOUNDCTRL blobs and save-account
-//      flag, written to HKCU\Software\psobbvr\PSOBB (the SonicTeam key
-//      with [registry] redirect=0). Read by the game at launch.
-//   3. VR settings - selected psobbvr.ini keys, read by the mod at
-//      launch.
 //   4. Spell wheel - psobbvr.ini [wheel]: each class's pages
 //      (psobbvr_wheel_core.hpp) and the wheel's main switches. A running
 //      game reloads them within a second of Save.
@@ -59,9 +59,10 @@ HFONT g_font = nullptr;
 HFONT g_font_bold = nullptr;
 HFONT g_font_mono = nullptr;
 
-enum Page { PAGE_BINDINGS = 0, PAGE_GAME = 1, PAGE_VR = 2, PAGE_WHEEL = 3, PAGE_COUNT = 4 };
+// In tab order.
+enum Page { PAGE_GAME = 0, PAGE_VR = 1, PAGE_BINDINGS = 2, PAGE_WHEEL = 3, PAGE_COUNT = 4 };
 HWND g_page[PAGE_COUNT] = {};
-int g_page_index = PAGE_BINDINGS;
+int g_page_index = PAGE_GAME;
 // Page scrolling, in screen pixels: each page's content height, the
 // visible height all pages share, and each page's scroll position.
 int g_page_content[PAGE_COUNT] = {};
@@ -154,7 +155,7 @@ void SetChecked(HWND h, bool v) { SendMessageA(h, BM_SETCHECK, v ? BST_CHECKED :
 int Sel(HWND h) { return (int)SendMessageA(h, CB_GETCURSEL, 0, 0); }
 void SetSel(HWND h, int i) { SendMessageA(h, CB_SETCURSEL, i, 0); }
 
-// ------------------------------------------------------- page 1: bindings
+// ---------------------------------------------------- controller bindings
 
 HWND g_combo[kActionCount] = {};
 // Notes above certain combos - actions that are deliberately unbound by
@@ -509,7 +510,7 @@ int BuildBindingsPage(HWND page) {
     return y + MARGIN;
 }
 
-// ---------------------------------------------------- page 2: game options
+// ----------------------------------------------------------- game options
 
 // GRAPHICCTRL = 9 dwords, SOUNDCTRL = 3 dwords.
 enum { G_TIER = 0, G_ADVANCED = 1, G_SHADOW = 2, G_ENEMY = 3, G_MAP = 4, G_CLIP = 5, G_FOG = 6,
@@ -525,6 +526,7 @@ constexpr DWORD kGraphicsLowEnd[9] = {2, 0, 0, 0, 0, 0, 0, 0, 0};
 constexpr DWORD kGraphicsVrDefault[9] = {3, 0, 0, 1, 1, 2, 0, 0, 0};
 constexpr DWORD kSoundStock[3] = {1, 1, 1};
 enum { PRESET_HIGH = 0, PRESET_NORMAL = 1, PRESET_LOW = 2, PRESET_CUSTOM = 3 };
+constexpr const char* kLowMediumHigh[] = {"Low", "Medium", "High"};
 
 struct GameOpts {
     DWORD g[9];
@@ -593,8 +595,7 @@ bool GameWrite(const GameOpts& o) {
 
 // Preset fields equal? Compares dwords 2..7: not the tier, not the
 // frame-skip pair, and not "Advanced Effect" (dword 1), which the mod
-// forces off at every launch (its screen-space particles make the HUD
-// scale up huge in VR), so it can never distinguish presets.
+// forces off at every launch (it can make the HUD scale up huge in VR), so it can never distinguish presets.
 bool FieldsEqual(const DWORD* a, const DWORD* b) {
     for (int i = 2; i < 8; i++)
         if (a[i] != b[i]) return false;
@@ -675,9 +676,10 @@ void GameSave() {
     GameShow(o);
     char line[300];
     snprintf(line, sizeof(line),
-             "Saved to HKCU\\%s: graphics tier %lu, shadow %lu (the mod forces Low at launch), "
+             "Saved to HKCU\\%s: graphics tier %lu, shadow detail %s, "
              "BGM %s, SE %s, save account %s. Takes effect at the next game launch.",
-             GameKeyPath(), (unsigned long)o.g[G_TIER], (unsigned long)o.g[G_SHADOW],
+             GameKeyPath(), (unsigned long)o.g[G_TIER],
+             kLowMediumHigh[o.g[G_SHADOW] > 2 ? 2 : o.g[G_SHADOW]],
              o.s[1] ? "on" : "off", o.s[2] ? "on" : "off", o.account_check ? "on" : "off");
     AppendLog(line);
     SetStatus("Saved. Game options take effect at the next game launch.");
@@ -688,7 +690,7 @@ void GameDefaultsToUi() {
     GameDefaults(o);
     GameShow(o);
     ClearLog();
-    AppendLog("The mod's defaults shown (what VR was tuned with: enemy High, map Medium, clip Far, vertex fog; sound on; account not saved) - not saved yet.");
+    AppendLog("The mod's defaults shown (what VR was tuned with: shadow Low, enemy High, map Medium, clip Far, vertex fog; sound on; account not saved) - not saved yet.");
 }
 
 void GameApplyPreset(int idx) {
@@ -709,15 +711,15 @@ void GameFieldChanged() {
     SetSel(g_g_preset, PresetOf(o.g));
 }
 
+// Defined with the VR settings page.
+void AddInfoIcon(HWND page, HWND ctl, bool checkbox, const char* text, const char* tip);
+
 int BuildGamePage(HWND page) {
     int y = MARGIN;
-    MakeLabel(page, "The settings the original game's option.exe managed. The mod keeps them in its own "
-                    "registry key, so other PSO installs on this PC are never affected. Resolution, colour "
-                    "depth, V-Sync and window mode are controlled by the mod and not shown here. Shadow "
-                    "detail is forced to Low at every launch (the detailed shadows swim in VR). Changes "
-                    "take effect at the next game launch.",
-              MARGIN, y, PAGE_W - 2 * MARGIN, 60, g_font);
-    y += 66;
+    MakeLabel(page, "When VR is enabled, these settings override anything you have set in the launcher "
+                    "options.  When VR is disabled, the launcher options take precedence.",
+              MARGIN, y, PAGE_W - 2 * MARGIN, 34, g_font);
+    y += 42;
     const int LBL = 150, CTL = 180, X0 = MARGIN + 10;
     // Graphics group
     const int gy = y;
@@ -728,21 +730,22 @@ int BuildGamePage(HWND page) {
     MakeLabel(page, "Fills the fields below, except frame skip",
               X0 + LBL + CTL + 10, yy + 3, 460, 18, g_font);
     yy += 28;
-    const char* lmh[] = {"Low", "Medium", "High"};
     const char* lh[] = {"Low", "High"};
     const char* clip[] = {"Near", "Mid", "Far"};   // the game clamps the dword to 0..2 on read
     const char* fog[] = {"Vertex fog", "Pixel fog", "Fog emulation"};
     const char* fs[] = {"0", "1", "2"};
-    MakeLabel(page, "Shadow detail", X0, yy + 3, LBL, 18, g_font);
-    g_g_shadow = MakeDropList(page, ID_G_SHADOW, X0 + LBL, yy, CTL, lmh, 3);
-    MakeLabel(page, "forced to Low at launch by the mod - kept here so presets round-trip",
-              X0 + LBL + CTL + 10, yy + 3, 460, 18, g_font);
+    const char* shadow = "Shadow detail";
+    AddInfoIcon(page, MakeLabel(page, shadow, X0, yy + 3, LBL, 18, g_font), false, shadow,
+                "Low: a round spot under each character. Medium and High: a shadow in the character's own "
+                "shape, sharper at High. In a few places the ground takes no such shadow, and characters "
+                "standing there have none. Medium and High cost some speed where many characters are near.");
+    g_g_shadow = MakeDropList(page, ID_G_SHADOW, X0 + LBL, yy, CTL, kLowMediumHigh, 3);
     yy += 28;
     MakeLabel(page, "Enemy detail", X0, yy + 3, LBL, 18, g_font);
     g_g_enemy = MakeDropList(page, ID_G_ENEMY, X0 + LBL, yy, CTL, lh, 2);
     yy += 28;
     MakeLabel(page, "Map detail", X0, yy + 3, LBL, 18, g_font);
-    g_g_map = MakeDropList(page, ID_G_MAP, X0 + LBL, yy, CTL, lmh, 3);
+    g_g_map = MakeDropList(page, ID_G_MAP, X0 + LBL, yy, CTL, kLowMediumHigh, 3);
     yy += 28;
     MakeLabel(page, "Clip distance", X0, yy + 3, LBL, 18, g_font);
     g_g_clip = MakeDropList(page, ID_G_CLIP, X0 + LBL, yy, CTL, clip, 3);
@@ -761,7 +764,7 @@ int BuildGamePage(HWND page) {
     g_g_lowres = MakeCheck(page, "Low resolution textures", ID_G_LOWRES, X0 + 210, yy, 200);
     g_g_autofs = MakeCheck(page, "Auto frame skip", ID_G_AUTOFS, X0 + 420, yy, 200);
     yy += 24;
-    MakeLabel(page, "Advanced effects stay off: their screen-space particles make the HUD jump to huge in VR.",
+    MakeLabel(page, "Advanced effects (glass and water effects) stay off: in VR they can make the HUD jump to huge.",
               X0, yy, PAGE_W - 2 * MARGIN - 20, 18, g_font);
     yy += 26;
     MakeGroup(page, "Graphics", MARGIN, gy, PAGE_W - 2 * MARGIN, yy - gy);
@@ -781,7 +784,7 @@ int BuildGamePage(HWND page) {
     return y + MARGIN;
 }
 
-// ------------------------------------------------------ page 3: VR knobs
+// ------------------------------------------------------------ VR settings
 
 enum KnobType { K_FLOAT, K_INT, K_BOOL, K_CHOICE, K_RESOLUTION };
 
@@ -796,15 +799,40 @@ struct Knob {
     const char* desc;         // shown in the status line while focused
     const char* mirror_key;   // a second key saved with the same value
     const char* tip;          // an information icon's hover text, or nullptr
+    bool keeps_value;         // K_BOOL: a ticked box left alone keeps the file's own "on" value
 };
 
 // The settings shown; everything else stays ini-only. The mod reads them
 // at launch.
 constexpr Knob kKnobs[] = {
+    // --- Above the groups, first on the page
+    {"vr", "enabled", "VR Enabled", K_BOOL, 0, 1, "1", nullptr,
+     "On: the game runs in VR with the settings of this program. Off: it runs flat on the monitor, as if the "
+     "mod were not installed, with the launcher's settings.",
+     nullptr, "Off: the game runs flat on the monitor, as if the mod were not installed, and uses the "
+     "launcher's graphics, sound and login settings instead of the Game options page. If the game came with "
+     "its own d3d8.dll (PSOBB.io does), flat play needs that file in the game folder, renamed to "
+     "d3d8-original.dll."},
     // --- Comfort and view
     {"render", "width", "Resolution per eye", K_RESOLUTION, 0, 0, "2880x2160",
      "1920x1440=1920x1440|2304x1728=2304x1728|2560x1920=2560x1920|2880x2160=2880x2160|3200x2400=3200x2400",
      "The image size rendered for each eye. Lower it if the headset stutters."},
+    {"vr", "smooth_camera", "Smooth camera (experimental)", K_BOOL, 0, 1, "0", nullptr,
+     "On: walking and turning move at the headset's own refresh rate instead of the game's 30 frames a second. "
+     "Needs much more of the graphics card.",
+     nullptr, "The game runs at 30 frames a second. This draws extra pictures in between with the camera moved, "
+     "so walking, turning and the HUD look smooth. Your hands and arms, and enemies and NPCs, have their own "
+     "settings below. Needs much more of the graphics card; where that is too much, it draws fewer extra pictures "
+     "by itself."},
+    {"vr", "smooth_arms", "Smooth hands and arms (experimental)", K_BOOL, 0, 1, "0", nullptr,
+     "On, with Smooth camera on: your hands, arms and weapon move at the headset's own refresh rate too.",
+     nullptr, "With Smooth camera on, your hands, what they hold and your arms move in every picture instead of 30 "
+     "times a second, a little later. Does nothing without Smooth camera."},
+    {"vr", "smooth_characters", "Smooth enemies and NPCs (experimental)", K_BOOL, 0, 2, "0", nullptr,
+     "On, with Smooth camera on: enemies and NPCs move in every picture instead of 30 times a second.",
+     nullptr, "Enemies and NPCs move in every picture instead of 30 times a second. Needs Smooth camera. So far "
+     "the enemies of the Forest, the Caves, the Mines and the Ruins, with the missiles and pieces that fly off "
+     "them, and the four bosses there; not other players. They are shown about a sixtieth of a second later.", true},
     {"vr", "world_scale", "World scale", K_FLOAT, 5, 15, "9", nullptr,
      "How big the world feels. 9 makes characters their true height; higher makes the world smaller."},
     {"vr", "eye_offset_m", "Eye height offset (m)", K_FLOAT, 0, 0.8, "0.36", nullptr,
@@ -892,6 +920,11 @@ constexpr Knob kKnobs[] = {
     // --- Troubleshooting
     {"debug", "enabled", "Diagnostic logging", K_BOOL, 0, 1, "1", nullptr,
      "Writes psobbvr-vr.log in the game folder (the last three launches are kept). Send it with bug reports."},
+    {"stereo", "alternate_eyes", "Alternating eye order", K_BOOL, 0, 1, "1", nullptr,
+     "On: each thing is drawn starting with the eye the last one ended on, which is less work for the graphics "
+     "card. Off: always the left eye first. The picture should look the same either way.",
+     nullptr, "The order the two eyes are drawn in. The picture should look the same either way, and On is "
+     "faster. If VR feels off to you, try it Off."},
 };
 constexpr int kKnobCount = sizeof(kKnobs) / sizeof(kKnobs[0]);
 
@@ -903,16 +936,18 @@ constexpr bool KeyEquals(const char* a, const char* b) {
     return *a == *b;
 }
 // Index of the knob with this ini key, or -1.
-constexpr int KnobIndex(const char* key) {
+constexpr int KnobIndex(const char* key, const char* section = "vr") {
     for (int i = 0; i < kKnobCount; i++)
-        if (KeyEquals(kKnobs[i].key, key))
+        if (KeyEquals(kKnobs[i].key, key) && KeyEquals(kKnobs[i].section, section))
             return i;
     return -1;
 }
+constexpr int kVrEnabledKnob = KnobIndex("enabled");
+static_assert(kVrEnabledKnob == 0, "VR Enabled is the page's first control");
 // First knob of each group, found by its key so adding a row cannot move
 // a group boundary. The first two groups share the left column.
-constexpr int kGroupStarts[] = {0, KnobIndex("snap_turn_deg"), KnobIndex("hand_presence"),
-                                KnobIndex("enabled")};
+constexpr int kGroupStarts[] = {kVrEnabledKnob + 1, KnobIndex("snap_turn_deg"),
+                                KnobIndex("hand_presence"), KnobIndex("enabled", "debug")};
 const char* kGroupNames[] = {"Comfort and view", "Movement", "Hands and combat", "Troubleshooting"};
 constexpr int kGroupCount = sizeof(kGroupStarts) / sizeof(kGroupStarts[0]);
 static_assert(kGroupStarts[0] < kGroupStarts[1] && kGroupStarts[1] < kGroupStarts[2] &&
@@ -1080,6 +1115,50 @@ void VrSyncTurning() {
     EnableWindow(g_knob[KnobIndex("snap_turn_around")], snap);
 }
 
+// The settings that only work with Smooth camera: grey them out while its box is
+// not ticked. They keep their own ticks.
+void VrSyncSmooth() {
+    const bool smooth = Checked(g_knob[KnobIndex("smooth_camera")]);
+    EnableWindow(g_knob[KnobIndex("smooth_arms")], smooth);
+    EnableWindow(g_knob[KnobIndex("smooth_characters")], smooth);
+}
+
+// A file holds this mod's own d3d8.dll (by one of its export names).
+bool IsModD3D8(const char* path) {
+    FILE* f = _fsopen(path, "rb", _SH_DENYNO);
+    if (f == nullptr)
+        return false;
+    std::string data;
+    char buf[16384];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0)
+        data.append(buf, n);
+    fclose(f);
+    return data.find("PsobbvrVrQuery") != std::string::npos;
+}
+
+// With VR Enabled off: say which d3d8.dll flat play will use.
+void VrNoteFlat() {
+    const auto beside_ini = [](const char* name) {
+        std::string path = g_ini_path;
+        path.resize(path.find_last_of("\\/") + 1);   // npos + 1 = 0: no folder in the path
+        return path + name;
+    };
+    const std::string original = beside_ini(settings::kOriginalD3D8);
+    const bool have = settings::FileExists(original.c_str());
+    if (have && !IsModD3D8(original.c_str()))
+        AppendLog("VR Enabled is off: the game runs flat with its own graphics (d3d8-original.dll) and the "
+                  "launcher's settings.");
+    else if (settings::FileExists(beside_ini(settings::kOriginalD3D8Settings).c_str())) {
+        AppendLog("The game cannot run flat yet: it needs its own d3d8.dll.");
+        AppendLog(have ? "The d3d8-original.dll here is a copy of the mod's d3d8.dll. Replace it with the "
+                         "game's original one."
+                       : "Put the game's original d3d8.dll in this folder under the name d3d8-original.dll.");
+        SetStatus("Saved, but the game cannot run flat yet - see above.");
+    } else
+        AppendLog("VR Enabled is off: the game runs flat with Windows' own Direct3D 8.");
+}
+
 void VrLoad(bool announce) {
     ClearLog();
     for (int i = 0; i < kKnobCount; i++) {
@@ -1088,6 +1167,7 @@ void VrLoad(bool announce) {
         KnobShow(kKnobs[i], g_knob[i], v);
     }
     VrSyncTurning();
+    VrSyncSmooth();
     char status[400];
     snprintf(status, sizeof(status), "%s  -  VR settings loaded.", g_ini_path);
     SetStatus(status);
@@ -1124,6 +1204,8 @@ void VrSave() {
         char cur[64], def[64];
         ReadIniValue(k, cur, sizeof(cur));
         KnobDefault(k, def, sizeof(def));
+        if (k.keeps_value && atoi(cur) != 0 && atoi(values[i]) != 0)
+            snprintf(values[i], sizeof(values[i]), "%s", cur);
         // psobbvr.ini keeps a value only while it differs from the default,
         // so a setting put back to its default follows later releases again.
         const bool at_default = settings::SameValue(values[i], def);
@@ -1163,6 +1245,8 @@ void VrSave() {
                  "the game starts.", written);
     AppendLog(line);
     SetStatus(line);
+    if (atoi(values[kVrEnabledKnob]) == 0)
+        VrNoteFlat();
 }
 
 void VrDefaults() {
@@ -1172,6 +1256,7 @@ void VrDefaults() {
         KnobShow(kKnobs[i], g_knob[i], def);
     }
     VrSyncTurning();
+    VrSyncSmooth();
     ClearLog();
     AppendLog("Shipped defaults shown for every VR setting - not saved yet.");
 }
@@ -1182,7 +1267,7 @@ constexpr int kInfoIconMax = 8;
 struct InfoIcon { HWND wnd = nullptr; HICON image = nullptr; };
 InfoIcon g_info_icons[kInfoIconMax];
 int g_info_icon_count = 0;
-HWND g_vr_tips = nullptr;
+HWND g_info_tips = nullptr;
 
 HICON LoadInfoImage() {
     HICON image = nullptr;
@@ -1199,8 +1284,8 @@ void ReloadInfoImages() {
             DestroyIcon(g_info_icons[i].image);
         g_info_icons[i].image = image;
     }
-    if (g_vr_tips != nullptr)
-        SendMessageA(g_vr_tips, TTM_SETMAXTIPWIDTH, 0, S(360));
+    if (g_info_tips != nullptr)
+        SendMessageA(g_info_tips, TTM_SETMAXTIPWIDTH, 0, S(360));
 }
 
 // Width of a control's text in its font, in device pixels.
@@ -1239,14 +1324,14 @@ void AddInfoIcon(HWND page, HWND ctl, bool checkbox, const char* text, const cha
     slot.wnd = icon;
     slot.image = LoadInfoImage();
     SendMessageA(icon, STM_SETICON, (WPARAM)slot.image, 0);
-    if (g_vr_tips == nullptr) {
-        g_vr_tips = CreateWindowExA(WS_EX_TOPMOST, TOOLTIPS_CLASSA, nullptr,
-                                    WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
-                                    CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
-                                    CW_USEDEFAULT, page, nullptr, nullptr, nullptr);
-        SendMessageA(g_vr_tips, TTM_SETMAXTIPWIDTH, 0, S(360));
-        SendMessageA(g_vr_tips, TTM_SETDELAYTIME, TTDT_INITIAL, 100);
-        SendMessageA(g_vr_tips, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
+    if (g_info_tips == nullptr) {
+        g_info_tips = CreateWindowExA(WS_EX_TOPMOST, TOOLTIPS_CLASSA, nullptr,
+                                      WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
+                                      CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                                      CW_USEDEFAULT, page, nullptr, nullptr, nullptr);
+        SendMessageA(g_info_tips, TTM_SETMAXTIPWIDTH, 0, S(360));
+        SendMessageA(g_info_tips, TTM_SETDELAYTIME, TTDT_INITIAL, 100);
+        SendMessageA(g_info_tips, TTM_SETDELAYTIME, TTDT_AUTOPOP, 20000);
     }
     TOOLINFOA ti = {};
     ti.cbSize = sizeof(ti);
@@ -1254,7 +1339,7 @@ void AddInfoIcon(HWND page, HWND ctl, bool checkbox, const char* text, const cha
     ti.hwnd = page;
     ti.uId = (UINT_PTR)icon;
     ti.lpszText = (LPSTR)tip;
-    SendMessageA(g_vr_tips, TTM_ADDTOOLA, 0, (LPARAM)&ti);
+    SendMessageA(g_info_tips, TTM_ADDTOOLA, 0, (LPARAM)&ti);
 }
 
 // One knob's row at (x0, yy) in a column col_w wide: a checkbox, or a
@@ -1298,6 +1383,15 @@ HWND MakeKnob(HWND page, const Knob& k, int id, int x0, int yy, int col_w, HWND*
 
 int BuildVrPage(HWND page) {
     int y = MARGIN;
+    {
+        const Knob& k = kKnobs[kVrEnabledKnob];
+        HWND label_ctl = nullptr;
+        const HWND ctl = MakeKnob(page, k, ID_VR_FIRST + kVrEnabledKnob, MARGIN, y, PAGE_W, &label_ctl);
+        SendMessageA(ctl, WM_SETFONT, (WPARAM)g_font_bold, TRUE);
+        AddInfoIcon(page, ctl, true, k.label, k.tip);
+        g_knob[kVrEnabledKnob] = ctl;
+        y += KNOB_ROW + 6;
+    }
     MakeLabel(page, "The mod's settings, saved in psobbvr.ini. Click a setting to see what it does in the "
                     "line at the bottom. Changes take effect the next time the game starts. More settings "
                     "are in the ini itself.",
@@ -1307,7 +1401,7 @@ int BuildVrPage(HWND page) {
     // the right.
     const int COL_W = (PAGE_W - 2 * MARGIN) / 2;
     int col_y[2] = {y, y};
-    for (int i = 0; i < kKnobCount; i++) {
+    for (int i = kGroupStarts[0]; i < kKnobCount; i++) {
         const int col = i < kGroupStarts[2] ? 0 : 1;
         const int x0 = MARGIN + col * COL_W;
         for (int g = 0; g < kGroupCount; g++) {
@@ -1331,7 +1425,7 @@ int BuildVrPage(HWND page) {
     return y + MARGIN;
 }
 
-// ------------------------------------------------------ page 4: spell wheel
+// ------------------------------------------------------------ spell wheel
 
 namespace wc = wheelcore;
 
@@ -2421,7 +2515,7 @@ void BuildUi(HWND wnd) {
     g_tab = CreateWindowExA(0, WC_TABCONTROLA, "", WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP,
                             0, 0, S(PAGE_W), S(TAB_H + 4), wnd, nullptr, inst, nullptr);
     SendMessageA(g_tab, WM_SETFONT, (WPARAM)g_font, TRUE);
-    const char* names[PAGE_COUNT] = {"Controller bindings", "Game options", "VR settings", "Spell wheel"};
+    const char* names[PAGE_COUNT] = {"Game options", "VR settings", "Controller bindings", "Spell wheel"};
     for (int i = 0; i < PAGE_COUNT; i++) {
         TCITEMA it = {};
         it.mask = TCIF_TEXT;
@@ -2584,6 +2678,8 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (id >= ID_VR_FIRST && id < ID_VR_FIRST + kKnobCount) {
             if (id == ID_VR_FIRST + KnobIndex("snap_turn_deg") && code == CBN_SELCHANGE)
                 VrSyncTurning();
+            if (id == ID_VR_FIRST + KnobIndex("smooth_camera") && code == BN_CLICKED)
+                VrSyncSmooth();
             // Focus on any VR control shows its explanation.
             if (code == EN_SETFOCUS || code == CBN_SETFOCUS || code == BN_SETFOCUS) {
                 const Knob& k = kKnobs[id - ID_VR_FIRST];
@@ -2612,9 +2708,9 @@ LRESULT CALLBACK WndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcA(wnd, msg, wp, lp);
 }
 
-int g_start_page = PAGE_BINDINGS;
+int g_start_page = PAGE_GAME;
 
-// Command line: [ini path] [--page bindings|game|vr|wheel]. The --page
+// Command line: [ini path] [--page game|vr|bindings|wheel]. The --page
 // switch opens on that page (for shortcuts and for screenshots).
 bool ResolveIniPath(const char* cmdline_in) {
     char cmdline[1024] = "";
@@ -2622,10 +2718,10 @@ bool ResolveIniPath(const char* cmdline_in) {
     if (char* pg = strstr(cmdline, "--page")) {
         const char* v = pg + 6;
         while (*v == ' ' || *v == '=') v++;
-        if (_strnicmp(v, "game", 4) == 0) g_start_page = PAGE_GAME;
-        else if (_strnicmp(v, "vr", 2) == 0) g_start_page = PAGE_VR;
+        if (_strnicmp(v, "vr", 2) == 0) g_start_page = PAGE_VR;
+        else if (_strnicmp(v, "bindings", 8) == 0) g_start_page = PAGE_BINDINGS;
         else if (_strnicmp(v, "wheel", 5) == 0) g_start_page = PAGE_WHEEL;
-        else g_start_page = PAGE_BINDINGS;
+        else g_start_page = PAGE_GAME;
         *pg = '\0';   // the rest (if any) is the ini path
     }
     if (cmdline[0] != '\0') {

@@ -10,6 +10,7 @@
 #include <unordered_set>
 #include "d3d8.hpp"
 #include "interface_query.hpp"
+#include "psobbvr_perf.hpp"
 
 class Direct3D8 : public IDirect3D8
 {
@@ -198,6 +199,8 @@ private:
 	D3DPRESENT_PARAMETERS LastPresentParams = {};
 	bool HaveLastPresentParams = false;
 	int DeviceLossFrames = 0;
+	// psobbvr: game ticks (EndScene calls) since the last Present.
+	int TicksSincePresent = 0;
 };
 
 class Direct3DSwapChain8 : public IDirect3DSwapChain8, public AddressLookupTableObject
@@ -233,6 +236,7 @@ public:
 	~Direct3DTexture8();
 
 	IDirect3DTexture9 *GetProxyInterface() const { return ProxyInterface; }
+
 
 	virtual HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObj) override;
 	virtual ULONG STDMETHODCALLTYPE AddRef() override;
@@ -355,6 +359,7 @@ public:
 
 	IDirect3DSurface9 *GetProxyInterface() const { return ProxyInterface; }
 
+
 	virtual HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObj) override;
 	virtual ULONG STDMETHODCALLTYPE AddRef() override;
 	virtual ULONG STDMETHODCALLTYPE Release() override;
@@ -413,6 +418,7 @@ public:
 
 	IDirect3DVertexBuffer9 *GetProxyInterface() const { return ProxyInterface; }
 
+
 	virtual HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObj) override;
 	virtual ULONG STDMETHODCALLTYPE AddRef() override;
 	virtual ULONG STDMETHODCALLTYPE Release() override;
@@ -445,6 +451,7 @@ public:
 	~Direct3DIndexBuffer8();
 
 	IDirect3DIndexBuffer9 *GetProxyInterface() const { return ProxyInterface; }
+
 
 	virtual HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppvObj) override;
 	virtual ULONG STDMETHODCALLTYPE AddRef() override;

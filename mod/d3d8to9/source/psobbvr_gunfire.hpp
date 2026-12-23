@@ -56,6 +56,7 @@
 #include "psobbvr_gamecam.hpp"
 #include "psobbvr_log.hpp"
 #include "psobbvr_probe.hpp"
+#include "psobbvr_smoothbodies.hpp"
 #include "psobbvr_targetaim.hpp"
 #include "psobbvr_vr.hpp"
 #include "psobbvr_weapongrip.hpp"
@@ -292,8 +293,8 @@ using PopupCtorFn = void*(__cdecl*)(const float* pos, int colour, int kind,
                                     int number);
 inline PopupCtorFn original_popup = nullptr;
 inline bool popup_hook_ok = false;
-// The held popup (mechgun_merge_popups): flushed from OnFrame two frames
-// after it was held, or at once when another popup arrives.
+// The held popup (mechgun_merge_popups): flushed from the OnFrame after the
+// tick it was held in, or at once when another popup arrives.
 inline bool pending_popup = false;
 inline bool pending_merged = false;
 inline float pending_pos[3] = {};
@@ -302,7 +303,7 @@ inline int pending_kind = 0;
 inline int pending_number = 0;
 inline uintptr_t pending_victim = 0;
 inline unsigned pending_tick = 0;
-inline unsigned popup_tick = 0;  // counts OnFrame calls
+inline unsigned popup_tick = 0;  // counts game ticks
 inline ReticleFn original_reticle = nullptr;
 inline bool mech_hooks_ok = false;
 inline bool reticle_hook_ok = false;
@@ -714,7 +715,7 @@ inline void* __cdecl PopupCtorHook(const float* pos, int colour, int kind,
     const bool same_spot = ddx * ddx + ddy * ddy + ddz * ddz <
                            POPUP_MERGE_RADIUS * POPUP_MERGE_RADIUS;
     if (pending_popup && !pending_merged && pending_victim == victim &&
-        same_spot && popup_tick - pending_tick <= 1) {
+        same_spot && popup_tick == pending_tick) {
         pending_number += number;
         pending_merged = true;
         PopupTrace("merge", victim, number);
@@ -735,9 +736,9 @@ inline void* __cdecl PopupCtorHook(const float* pos, int colour, int kind,
 
 inline void OnFrame() {
     MaintainFacingSnap();
-    // Flush the held popup once its partner's chance has passed.
+    // Flush the held popup: both barrels' numbers come in the same tick.
     popup_tick++;
-    if (pending_popup && popup_tick >= pending_tick + 2)
+    if (pending_popup)
         FlushPendingPopup();
     aim_valid = false;
     aim_valid_l = false;
@@ -1167,8 +1168,17 @@ inline void RenderRotatedReticle(void* obj) {
 //   rotated copy at the left lock.
 // - Lock owned by the left hand only: the rotated marker instead, so
 //   the normal look always means the right hand.
+//
+// With the smooth camera, each marker goes with its own enemy to where the
+// picture being drawn has it (smoothbodies::MarkerScope).
 inline void __fastcall ReticleDrawHook(void* obj, void* edx) {
     const uintptr_t o = reinterpret_cast<uintptr_t>(obj);
+    const bool readable = smoothbodies::active && o != 0 && diag::Accessible(o + 0x1C, 0x50, false);
+    // 0x7A356C takes the enemy's place anew in states 0 and 1. In state 2 the
+    // marker fades where it was left, and the enemy goes on without it.
+    const smoothbodies::MarkerScope with_enemy(readable && *reinterpret_cast<const uint32_t*>(o + 0x1C) <= 1,
+                                               readable ? *reinterpret_cast<const uint16_t*>(o + 0x64) : uint16_t(0),
+                                               obj, reinterpret_cast<const float*>(o + 0x40));
     if (!vrmod::config.mechgun_reticle || dual_kind < 0 || o == 0 ||
         !diag::Accessible(o + 0x1C, 0x50, true) ||
         *reinterpret_cast<const uint8_t*>(o + 0x60) != 2) {
@@ -1217,7 +1227,10 @@ inline void __fastcall ReticleDrawHook(void* obj, void* edx) {
     opos[0] = pos[0];
     opos[1] = pos[1];
     opos[2] = pos[2];
-    RenderRotatedReticle(obj);
+    {
+        const smoothbodies::MarkerScope with_left_enemy(true, left_lock_id, obj, opos);
+        RenderRotatedReticle(obj);
+    }
     opos[0] = sv[0];
     opos[1] = sv[1];
     opos[2] = sv[2];

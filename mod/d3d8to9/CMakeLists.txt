@@ -19,6 +19,13 @@ set(D3D8TO9_SOURCE
   source/interface_query.cpp
   source/interface_query.hpp
   source/psobbvr_probe.hpp
+  source/psobbvr_eyestate.hpp
+  source/psobbvr_smootharms.hpp
+  source/psobbvr_smoothbodies.hpp
+  source/psobbvr_smoothclasses.hpp
+  source/psobbvr_smoothcam.hpp
+  source/psobbvr_smoothplan.hpp
+  source/psobbvr_quadpaint.hpp
   source/psobbvr_bindings_core.hpp
   source/psobbvr_bindings.hpp
   source/psobbvr_wheel_core.hpp
@@ -34,9 +41,7 @@ set(D3D8TO9_SOURCE
   source/psobbvr_vr_openvr.cpp
   source/psobbvr_vr_openxr.cpp
   source/psobbvr_log.hpp
-  source/psobbvr_handclose_core.hpp
-  source/psobbvr_handclose_adapt.hpp
-  source/psobbvr_handclose.hpp
+  source/psobbvr_flat.hpp
   source/psobbvr_handweld.hpp
   source/psobbvr_handref.hpp
   source/psobbvr_weaponsnap_core.hpp

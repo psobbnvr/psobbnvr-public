@@ -3,7 +3,8 @@
 // (registry_redirect.cpp), hooks the game's D3D init to set up the game
 // window and, in the developer build, the ImGui panel (overlay.cpp), and
 // wraps DirectInput so the controller mapper's synthetic keys reach the
-// game.
+// game. With the VR Enabled setting off it does none of that and only
+// forwards to the system dinput8.dll.
 
 #define DIRECTINPUT_VERSION 0x0800
 #include <windows.h>
@@ -22,6 +23,9 @@ namespace {
 
 using DirectInput8CreateFn = HRESULT(WINAPI*)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
 DirectInput8CreateFn g_real_directinput8_create = nullptr;
+
+// VR Enabled is off: the game plays as if the mod were not installed.
+bool g_flat = false;
 
 bool EnsureRealDInput8Loaded() {
     if (g_real_directinput8_create)
@@ -43,15 +47,16 @@ bool EnsureRealDInput8Loaded() {
     return true;
 }
 
-// Forces WINDOW_MODE and two GRAPHICCTRL fields in the game's key
+// Forces WINDOW_MODE and one GRAPHICCTRL field in the game's key
 // (regredirect::SettingsKeyPath()) before any game code reads them; the
-// redirect off, or preferences copied from the shared key, can bring back
-// bad values:
+// redirect off, or preferences copied from the shared key when ours was
+// created, can bring bad values:
 //   WINDOW_MODE: must be 1 (windowed); 0 (fullscreen) fails device
 //     creation and the game exits silently.
-//   GRAPHICCTRL byte 8 (dword 2): shadow detail, 0 = Low (blob), 2 = High.
-//     High renders silhouette shadows from camera state we overwrite with
-//     the head pose, so they swim in VR. Other fields are left alone.
+//   GRAPHICCTRL byte 4 (dword 1): "Advanced Effect", must be 0. Its
+//     glass and water effects copy the picture each frame (0x501E49), and
+//     d3d8.dll can hand the game the HUD's texture as the screen there: the
+//     HUD then scales up huge. Other fields are left alone.
 void ForceSharedRegistrySettings() {
     HKEY key = nullptr;
     const char* key_path = regredirect::SettingsKeyPath();
@@ -82,12 +87,9 @@ void ForceSharedRegistrySettings() {
             logging::Line("registry: WINDOW_MODE was unset, forced to 1");
     }
 
-    // --- GRAPHICCTRL: shadow (byte 8) and "Advanced Effect" (byte 4) to 0 ---
-    // Only those two bytes are patched. Advanced effects put grass and
-    // particles on the screen plane, where the 2D classifier mistakes them
-    // for HUD and the HUD scales up huge. A missing or short blob is
-    // skipped (the game then defaults shadows off).
-    constexpr DWORD kShadowByteOffset = 8;
+    // --- GRAPHICCTRL: "Advanced Effect" (byte 4) to 0 ---
+    // Only that byte is patched. A missing or short blob is skipped (the
+    // game then uses its built-in defaults, with this off).
     constexpr DWORD kAdvancedByteOffset = 4;
     BYTE blob[64] = {};
     DWORD blob_size = sizeof(blob);
@@ -101,20 +103,15 @@ void ForceSharedRegistrySettings() {
                       "clip=%lu fog=%lu lowres=%lu frameskip=%lu",
                       g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8]);
     }
-    if (status == ERROR_SUCCESS && blob_type == REG_BINARY && blob_size > kShadowByteOffset) {
-        const BYTE shadow_was = blob[kShadowByteOffset];
+    if (status == ERROR_SUCCESS && blob_type == REG_BINARY && blob_size > kAdvancedByteOffset) {
         const BYTE advanced_was = blob[kAdvancedByteOffset];
-        if (shadow_was != 0 || advanced_was != 0) {
-            blob[kShadowByteOffset] = 0;
+        if (advanced_was != 0) {
             blob[kAdvancedByteOffset] = 0;
             status = RegSetValueExA(key, "GRAPHICCTRL", 0, REG_BINARY, blob, blob_size);
             if (status != ERROR_SUCCESS)
-                logging::Line("registry: failed to set GRAPHICCTRL shadow=Low / advanced=off (error %ld)", (long)status);
-            if (status == ERROR_SUCCESS && shadow_was != 0)
-                logging::Line("registry: GRAPHICCTRL shadow detail was %u, forced to 0 (Low - detailed shadows swim in VR)",
-                              (unsigned)shadow_was);
-            if (status == ERROR_SUCCESS && advanced_was != 0)
-                logging::Line("registry: GRAPHICCTRL advanced effects was %u, forced to 0 (their screen-space particles break the HUD placement in VR)",
+                logging::Line("registry: failed to set GRAPHICCTRL advanced=off (error %ld)", (long)status);
+            else
+                logging::Line("registry: GRAPHICCTRL advanced effects was %u, forced to 0 (their copy of the picture breaks the HUD placement in VR)",
                               (unsigned)advanced_was);
         }
     }
@@ -207,6 +204,42 @@ bool RedirectEnabledFromIni() {
     return IniInt("registry", "redirect", 1) != 0;
 }
 
+// PSOBB.io's frame generation plugin (patches\framegen.asi) presents every
+// frame several times, which strobes in the headset. It reads its switch
+// once, when it is loaded, with GetPrivateProfileIntA from framegen.cfg, and
+// hooks nothing when that says 0. The game loads its plugins after this DLL,
+// so in VR the answer is 0 whatever the launcher saved; the file is left
+// alone for flat play.
+using GetPrivateProfileIntAFn = UINT(WINAPI*)(LPCSTR, LPCSTR, INT, LPCSTR);
+GetPrivateProfileIntAFn g_original_profile_int = nullptr;
+
+UINT WINAPI HookedGetPrivateProfileIntA(LPCSTR section, LPCSTR key, INT def, LPCSTR file) {
+    const UINT value = g_original_profile_int(section, key, def, file);
+    if (value == 0 || key == nullptr || file == nullptr || _stricmp(key, "FrameGen") != 0)
+        return value;
+    const char* slash = strrchr(file, '\\');
+    if (_stricmp(slash != nullptr ? slash + 1 : file, "framegen.cfg") != 0)
+        return value;
+    logging::Line("frame generation is on in the launcher: kept off in VR");
+    return 0;
+}
+
+void BlockFrameGeneration() {
+    const HMODULE kernel = GetModuleHandleA("kernel32.dll");
+    void* target = kernel != nullptr
+                       ? reinterpret_cast<void*>(GetProcAddress(kernel, "GetPrivateProfileIntA"))
+                       : nullptr;
+    MH_STATUS status = MH_ERROR_FUNCTION_NOT_FOUND;
+    if (target != nullptr)
+        status = MH_CreateHook(target, reinterpret_cast<LPVOID>(&HookedGetPrivateProfileIntA),
+                               reinterpret_cast<LPVOID*>(&g_original_profile_int));
+    if (status == MH_OK)
+        status = MH_EnableHook(target);
+    if (status != MH_OK)
+        logging::Line("frame generation cannot be kept off (%s): turn it off in the launcher",
+                      MH_StatusToString(status));
+}
+
 void Initialize() {
 #ifndef PSOBBVR_GIT_REV
 #define PSOBBVR_GIT_REV "unknown"
@@ -220,6 +253,12 @@ void Initialize() {
         const settings::TidyResult tidy = settings::Tidy(ini);
         if (tidy.note[0] != '\0')
             logging::Line("settings: %s", tidy.note);
+    }
+    if (!settings::VrEnabled()) {
+        g_flat = true;
+        logging::Line("VR Enabled is off ([vr] enabled=0): flat play. No hooks; the game uses "
+                      "its own registry key and settings");
+        return;
     }
     // Controller buttons while the window is unfocused (dinput_proxy.h).
     keyinject::unfocused_input = IniInt("vr", "unfocused_input", 1) != 0;
@@ -241,8 +280,9 @@ void Initialize() {
     // The registry hooks go in first so every later registry access - the
     // seed, the self-heal, and all of the game's - lands in our own key.
     regredirect::Install(RedirectEnabledFromIni());
-    regredirect::SeedOrSync();
+    regredirect::Seed();
     ForceSharedRegistrySettings();
+    BlockFrameGeneration();
     status = MH_CreateHook(reinterpret_cast<LPVOID>(psobb::kInitD3DFunc),
                            reinterpret_cast<LPVOID>(&HookedGameInitD3D),
                            reinterpret_cast<LPVOID*>(&g_original_init_d3d));
@@ -296,6 +336,12 @@ HRESULT WINAPI DirectInput8Create(HINSTANCE inst, DWORD version, REFIID riid, LP
         return DIERR_GENERIC;
 
     HRESULT hr = g_real_directinput8_create(inst, version, riid, out, outer);
+    if (g_flat) {
+        logging::Line("flat play: graphics by %s",
+                      GetModuleHandleA(settings::kOriginalD3D8) != nullptr
+                          ? "d3d8-original.dll" : "Windows' own d3d8.dll (no d3d8-original.dll loaded)");
+        return hr;
+    }
     if (SUCCEEDED(hr) && out && *out && IsEqualGUID(riid, IID_IDirectInput8A)) {
         *out = new DInputProxy(static_cast<IDirectInput8A*>(*out));
         logging::Line("DirectInput8 (ANSI) interface wrapped");

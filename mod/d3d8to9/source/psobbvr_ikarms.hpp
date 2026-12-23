@@ -55,6 +55,15 @@
 // ik_reach_cm, ik_arm_match and ik_stretch_max size the arm. ik_torso turns
 // the chest, and the shoulders and arms on it, toward the player's own torso
 // (TorsoStep), the head chains staying under the camera.
+//
+// The game's shadow map (psobbvr_shadowmap.hpp) draws the body once more,
+// before the scene, and that walk gets a pose of its own. The first-person
+// view hides that the arms hang off the headset and not off the torso; a
+// shadow shows it. So there the arms start at the shoulders the torso has,
+// without our shifts, reach for the same targets, and stretch as far as that
+// takes; the head turns back on the neck and not about the chest. Whatever
+// that walk writes is put back after it (EachWalkVariable), so the scene's
+// walk goes on from the scene's last one.
 #pragma once
 
 #include <cmath>
@@ -63,6 +72,8 @@
 
 #include "MinHook.h"
 #include "psobbvr_gamecam.hpp"
+#include "psobbvr_smootharms.hpp"
+#include "psobbvr_smoothcam.hpp"
 #include "psobbvr_log.hpp"
 #include "psobbvr_probe.hpp"
 #include "psobbvr_vr.hpp"
@@ -111,6 +122,11 @@ constexpr ArmBones ARM_BONES[2] = {{28, 29, 31, 35, 32, 37, {30, 36}},
 // The arm's length factor stays within this range of the character's own.
 constexpr float LENGTH_FACTOR_MIN = 0.5f;
 constexpr float LENGTH_FACTOR_MAX = 2.0f;
+// How far an arm stretches past its fitted length in the shadow map. The
+// torso's own shoulder can be half a meter from where the first-person arm
+// starts, and the weapon's shadow is where it is held, so the arm reaches it:
+// a longer arm shows less in a shadow than a hand apart from it.
+constexpr float SHADOW_STRETCH_MAX = 2.0f;
 // The chest (parent of both shoulders, the neck and the head) and the two
 // chains on it that lead to the head.
 constexpr int CHEST_BONE = 25;
@@ -491,8 +507,11 @@ inline bool SameCharacter(const CharacterKey& a, const CharacterKey& b) {
            a.proportion[0] == b.proportion[0] && a.proportion[1] == b.proportion[1];
 }
 
-// Walk state.
+// Walk state. Anything a walk writes also belongs in EachWalkVariable.
 inline bool walk_active = false;
+// This walk draws the body into the shadow map, in the pose for it.
+inline bool walk_shadow = false;
+constexpr bool shadow_arms = true;
 inline uintptr_t walk_bones = 0;
 inline D3DMATRIX walk_root = {};             // camera-relative
 inline D3DMATRIX walk_root_inv = {};
@@ -541,6 +560,43 @@ inline int posed_this_pass = 0, posed_last_pass = 0;
 inline int callbacks_last_walk = 0;
 inline bool logged_first_pose = false;
 inline int trace_walks = 0;  // developer build: log this many walks
+
+// Every variable a walk writes, but for the model's own (a shadow walk never
+// changes the model, BeginWalk) and the counters EndWalk keeps for the
+// scene's walks.
+template <typename Fn>
+constexpr void EachWalkVariable(Fn fn) {
+    fn(arms);
+    fn(walk_bones); fn(walk_callbacks);
+    fn(walk_root); fn(walk_root_inv); fn(walk_char_from_world); fn(walk_char_per_world);
+    fn(walk_raise); fn(walk_shoulder); fn(walk_head_shift);
+    fn(walk_twist); fn(walk_twist_sin); fn(walk_twist_cos); fn(walk_twist_raw);
+    fn(twist_prev); fn(twist_prev_time); fn(have_twist_prev);
+    fn(walk_chest_pivot); fn(have_chest_pivot);
+    fn(walk_idle_state); fn(prev_feet); fn(have_prev_feet);
+    fn(walk_battle_stance); fn(walk_relaxed_clip); fn(walk_clip);
+    fn(prev_clip); fn(prev_mode); fn(have_prev_clip);
+}
+constexpr size_t WalkVariableBytes() {
+    size_t n = 0;
+    EachWalkVariable([&n](auto& v) { n += sizeof(v); });
+    return n;
+}
+inline uint8_t kept_walk[WalkVariableBytes()];
+inline void KeepWalkVariables() {
+    uint8_t* to = kept_walk;
+    EachWalkVariable([&to](auto& v) {
+        memcpy(to, &v, sizeof(v));
+        to += sizeof(v);
+    });
+}
+inline void PutBackWalkVariables() {
+    const uint8_t* from = kept_walk;
+    EachWalkVariable([&from](auto& v) {
+        memcpy(&v, from, sizeof(v));
+        from += sizeof(v);
+    });
+}
 
 inline bool Active() {
     return installed && vrmod::config.ik_arms != 0 && gamecam::DrivesView();
@@ -976,7 +1032,7 @@ inline void OnUpper(int side, D3DMATRIX* top) {
     Vec3 S = Row(c, 3);
     const bool anchor = vrmod::config.ik_anchor != 0;
     arm.last_anchor_gap = 0.0f;
-    if (anchor) {
+    if (anchor && !walk_shadow) {
         const Vec3 shift = ShoulderShift(side);
         // The idle record lives in the untwisted frame: the animated
         // shoulder is turned back out of the twist for it, and the held
@@ -1010,7 +1066,8 @@ inline void OnUpper(int side, D3DMATRIX* top) {
         wrist = vrmod::Multiply(*rel, grip);
     }
     // The arm's length: fitted to the player's reach, then stretched up to
-    // ik_stretch_max toward a target still past it.
+    // ik_stretch_max (in the shadow map SHADOW_STRETCH_MAX) toward a target
+    // still past it.
     const Vec3 P = Row(wrist, 3);
     const float fit = rel != nullptr ? LengthFactor(arm, *rel) : 1.0f;
     const float full = MaxReach(arm, fit);
@@ -1026,7 +1083,7 @@ inline void OnUpper(int side, D3DMATRIX* top) {
             if (r > 1e-3f)
                 stretch *= reach / r;
         }
-        const float cap = 1.0f + vrmod::config.ik_stretch_max;
+        const float cap = walk_shadow ? SHADOW_STRETCH_MAX : 1.0f + vrmod::config.ik_stretch_max;
         if (stretch > cap)
             stretch = cap;
     }
@@ -1037,7 +1094,10 @@ inline void OnUpper(int side, D3DMATRIX* top) {
     if (!Solve(arm, S, P, arm.upper_len * scale, f, pole, 0.0f, upper, fore))
         return;
     if (vrmod::config.ik_elbow != 0) {
-        const float swivel = ElbowSwivel(arm, side, fore, wrist);
+        // The shadow's elbow is turned as the first-person one last was.
+        const float swivel = !walk_shadow      ? ElbowSwivel(arm, side, fore, wrist)
+                             : arm.have_swivel ? arm.swivel
+                                               : 0.0f;
         D3DMATRIX upper_turned, fore_turned;
         if (swivel != 0.0f && Solve(arm, S, P, arm.upper_len * scale, f, pole, swivel,
                                     upper_turned, fore_turned)) {
@@ -1145,6 +1205,7 @@ inline void OnBone() {
     const uintptr_t index = (cursor - walk_bones) / 64;
     if (index >= BONE_COUNT)
         return;
+    smootharms::arm_bone = index >= (uintptr_t)SHOULDER_BONES[0] && index < (uintptr_t)NECK_FRONT_BONE;
     // ik_raise_cm: the chest and everything on it up, the neck and head
     // chains back down, so the head and the eye height measured from it stay.
     // The torso twist turns the chest, and so everything on it, about the
@@ -1156,11 +1217,15 @@ inline void OnBone() {
         if (top == nullptr ||
             !diag::Accessible(reinterpret_cast<uintptr_t>(top), sizeof(D3DMATRIX), true))
             return;
-        if (index != CHEST_BONE && walk_twist != 0.0f && have_chest_pivot)
-            *top = vrmod::Multiply(
-                TurnFrame(vrmod::Multiply(*top, walk_root_inv), walk_chest_pivot,
-                          -walk_twist_sin, walk_twist_cos),
-                walk_root);
+        if (index != CHEST_BONE && walk_twist != 0.0f && have_chest_pivot) {
+            const D3DMATRIX c = vrmod::Multiply(*top, walk_root_inv);
+            // The chest leans, so its turn swings the neck sideways. The
+            // first-person head goes back to its place under the camera; the
+            // shadow's stays on the neck and only faces back.
+            *top = vrmod::Multiply(TurnFrame(c, walk_shadow ? Row(c, 3) : walk_chest_pivot,
+                                             -walk_twist_sin, walk_twist_cos),
+                                   walk_root);
+        }
         if (walk_raise != 0.0f)
             Shift(top, {0.0f, index == CHEST_BONE ? walk_raise : -walk_raise, 0.0f});
         if (index == CHEST_BONE && walk_twist != 0.0f) {
@@ -1231,6 +1296,10 @@ inline bool BeginWalk(uintptr_t entity) {
         !diag::Accessible(reinterpret_cast<uintptr_t>(top), sizeof(D3DMATRIX), false))
         return false;
     if (entity != model_entity || tree != model_tree) {
+        // Nothing is measured on a new model yet: the scene's walk is to be
+        // its first.
+        if (walk_shadow)
+            return false;
         StashRestPose();
         model_entity = entity;
         model_tree = tree;
@@ -1348,9 +1417,10 @@ inline bool BeginWalk(uintptr_t entity) {
                               TransformPoint(neutral, walk_char_from_world);
         }
     }
-    walk_raise = vrmod::config.ik_raise_cm * 0.01f * vrmod::config.world_scale;
+    // Shifts for the raised camera; the shadow's body has none.
     {
-        const float k = 0.01f * vrmod::config.world_scale;
+        const float k = walk_shadow ? 0.0f : 0.01f * vrmod::config.world_scale;
+        walk_raise = vrmod::config.ik_raise_cm * k;
         walk_shoulder = {vrmod::config.ik_shoulder_in_cm * k,
                          vrmod::config.ik_shoulder_up_cm * k,
                          vrmod::config.ik_shoulder_fwd_cm * k};
@@ -1364,7 +1434,10 @@ inline bool BeginWalk(uintptr_t entity) {
     return true;
 }
 
+
 inline void EndWalk() {
+    if (walk_shadow)
+        return;
     walks_this_pass++;
     callbacks_last_walk = walk_callbacks;
     CheckRestStash();
@@ -1381,16 +1454,109 @@ inline void EndWalk() {
     }
 }
 
+// The equipped shield (slot 3 of the entity's equipment, class 0xB0F880) and the
+// bone it is drawn on (its draw 0x5E2490 reads the entity's bone array): 34, 37
+// or 40, or 58 on the head. -1 = none on an arm.
+constexpr uintptr_t PLAYER_SHIELD_SLOT = 0xE04;
+inline int ShieldBone(uintptr_t entity) {
+    if (!diag::Accessible(entity + PLAYER_SHIELD_SLOT, 4, false))
+        return -1;
+    const uintptr_t shield = *reinterpret_cast<const uintptr_t*>(entity + PLAYER_SHIELD_SLOT);
+    if (shield == 0 || !diag::Accessible(shield + weapongrip::WEAPON_ATTACH_BONE_OFFSET, 1, false))
+        return -1;
+    const int bone = *reinterpret_cast<const int8_t*>(shield + weapongrip::WEAPON_ATTACH_BONE_OFFSET);
+    return bone >= SHOULDER_BONES[0] && bone < NECK_FRONT_BONE ? bone : -1;
+}
+inline D3DMATRIX BoneInWorld(int bone) {
+    return vrmod::Multiply(*reinterpret_cast<const D3DMATRIX*>(walk_bones + (uintptr_t)bone * 64),
+                           *reinterpret_cast<const D3DMATRIX*>(INVERSE_VIEW_ADDR));
+}
+
+// After the drawing walk: the shield goes with its bone from picture to picture.
+inline void PlaceShield(int bone) {
+    const D3DMATRIX now = BoneInWorld(bone);
+    const Vec3 at = Row(now, 3);
+    D3DMATRIX inverse, to[vrmod::kMaxPictures];
+    if (!AffineInverse(now, inverse))
+        return;
+    for (int k = 0; k < smootharms::pictures; k++) {
+        const D3DMATRIX& then = smootharms::shield_bone[k];
+        to[k] = vrmod::Multiply(inverse, then);
+        SetRow(to[k], 3, {0.0f, 0.0f, 0.0f});
+        if (!Orthonormalize(to[k]))  // the body's proportions leave a trace of scale
+            return;
+        SetRow(to[k], 3, Row(then, 3) - TransformPoint(at, to[k]));
+    }
+    smoothcam::PlaceShield(&at.x, to);
+}
+
+// Smooth camera: walks the body once for each of this update's pictures, with
+// the hands where that picture has them, and keeps the arms' vertices
+// (psobbvr_smootharms.hpp). Nothing is drawn, and what a walk writes is put back
+// after it; the bone array gets the update's own pose from the drawing walk
+// that follows. Returns whether that walk has them to draw with.
+inline bool TakePictures(WalkFn original, void* self, void* edx, uintptr_t entity) {
+    smootharms::pictures = 0;
+    if (!smoothcam::blended || !(smoothcam::hand_moves[0] || smoothcam::hand_moves[1]) ||
+        vrmod::config.ik_arms != 1 || entity != model_entity ||
+        !diag::Accessible(entity + ENTITY_TREE_OFFSET, 4, false) ||
+        *reinterpret_cast<const uintptr_t*>(entity + ENTITY_TREE_OFFSET) != model_tree)
+        return false;  // a new model is measured by a drawing walk first
+    const int shield = ShieldBone(entity);
+    for (int k = 0; k < smoothcam::count; k++) {
+        KeepWalkVariables();
+        for (int side = 0; side < 2; side++)
+            if (arms[side].have_target && smoothcam::hand_moves[side])
+                arms[side].target_world =
+                    vrmod::Multiply(arms[side].target_world, smoothcam::moved[side][k]);
+        const bool ready = BeginWalk(entity);
+        if (ready) {
+            smootharms::BeginTake(k);
+            walk_active = true;
+            original(self, edx);
+            walk_active = false;
+            smootharms::EndTake();
+            if (shield >= 0)
+                smootharms::shield_bone[k] = BoneInWorld(shield);
+        }
+        PutBackWalkVariables();
+        if (!ready)
+            return false;
+    }
+    smootharms::pictures = smoothcam::count;
+    return true;
+}
+
 inline void WalkBracket(WalkFn original, void* self, void* edx) {
     const uintptr_t entity = reinterpret_cast<uintptr_t>(self);
-    const bool mine = !walk_active && entity != 0 && Active() &&
-                      entity == gamecam::ResolveEntity() && BeginWalk(entity);
+    const smoothcam::OwnScope own(entity != 0 && entity == gamecam::ResolveEntity());
+    const bool local = !walk_active && entity != 0 && Active() &&
+                       entity == gamecam::ResolveEntity();
+    const bool shadow = local && shadow_arms && shadowmap::PassOpen();
+    if (shadow) {
+        KeepWalkVariables();
+        walk_shadow = true;
+    }
+    const bool taken = local && !shadow && !shadowmap::PassOpen() &&
+                       TakePictures(original, self, edx, entity);
+    const bool mine = local && BeginWalk(entity);
     if (mine)
         walk_active = true;
+    smootharms::next_strip = taken && mine ? 0 : -1;
     original(self, edx);
+    smootharms::next_strip = -1;
+    if (taken && mine) {
+        const int shield = ShieldBone(entity);
+        if (shield >= 0)
+            PlaceShield(shield);
+    }
     if (mine) {
         walk_active = false;
         EndWalk();
+    }
+    if (shadow) {
+        walk_shadow = false;
+        PutBackWalkVariables();
     }
 }
 
@@ -1403,8 +1569,8 @@ inline void __fastcall HookWalkLod(void* self, void* edx) {
 }
 
 
-// The torso estimate, stepped once per frame from the tracked head and the
-// hand positions (tracking space) in `in`.
+// The torso estimate, stepped by the time since its last step from the
+// tracked head and the hand positions (tracking space) in `in`.
 inline void StepTorso(TorsoInput in) {
     if (vrmod::config.ik_torso == 0) {
         torso = TorsoState();
@@ -1434,9 +1600,27 @@ inline void StepTorso(TorsoInput in) {
     TorsoStep(torso, in, p, (float)dt);
 }
 
+// Called from Present before new poses are fetched: eases the estimate on the
+// poses held until now, so OnFrame's step on the new ones covers only the
+// time since they came.
+inline void StepTorsoBeforePoses() {
+    if (!Active())
+        return;
+    TorsoInput in = {};
+    in.have_hands = true;
+    for (int side = 0; side < 2; side++) {
+        D3DMATRIX pose;
+        if (vrmod::Get()->GetHandPose(side, pose))
+            in.hand[side] = {pose._41, pose._42, pose._43};
+        else
+            in.have_hands = false;
+    }
+    StepTorso(in);
+}
 
-// Once per BeginScene pass, after weapongrip::OnFrame (the grip tuple and
-// this frame's takeover pose).
+
+// Once per game tick, after weapongrip::OnFrame (the grip tuple and this
+// frame's takeover pose).
 inline void OnFrame() {
     walks_last_pass = walks_this_pass;
     posed_last_pass = posed_this_pass;
@@ -1445,8 +1629,6 @@ inline void OnFrame() {
     for (Arm& a : arms)
         a.have_target = false;
     have_neck = false;
-    // For the weapon's placement next pass (weapongrip::melee_on_line).
-    weapongrip::ik_poses_hands = Active();
     // The torso estimate is kept while inactive (loading, menus): the
     // player's own torso has not moved, and re-seeding from the head would
     // start it wrong for a player looking aside.

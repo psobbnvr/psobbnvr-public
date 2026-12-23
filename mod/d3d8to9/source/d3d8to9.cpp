@@ -10,6 +10,7 @@
 #include "psobbvr_stereo.hpp"
 #include "psobbvr_d3d9ex.hpp"
 #include "psobbvr_gamecam.hpp"
+#include "psobbvr_flat.hpp"
 
 PFN_D3DXAssembleShader D3DXAssembleShader = nullptr;
 PFN_D3DXDisassembleShader D3DXDisassembleShader = nullptr;
@@ -19,6 +20,14 @@ PFN_D3DXLoadSurfaceFromSurface D3DXLoadSurfaceFromSurface = nullptr;
  // Very simple logging for the purpose of debugging only.
 std::ofstream LOG;
 #endif
+
+// psobbvr: flat play loads the game's own d3d8.dll here (psobbvr_flat.hpp).
+BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID)
+{
+	if (reason == DLL_PROCESS_ATTACH)
+		flat::OnLoad(module);
+	return TRUE;
+}
 
 extern "C" HRESULT WINAPI ValidatePixelShader(const DWORD* pPixelShader, const D3DCAPS8* pCaps, BOOL ReturnErrors, char** pErrorsString)
 {
@@ -171,6 +180,7 @@ extern "C" void WINAPI PsobbvrStereoFinishFrame(void)
 	stereo::FinishFrame();
 }
 
+
 // psobbvr: arm a dump of the next presented frame to a .bmp file
 // (see psobbvr_framedump.hpp). Null/empty path -> psobbvr-frame-NNN.bmp in
 // the working directory. Developer build only; the export stays so the
@@ -238,6 +248,10 @@ extern "C" void WINAPI PsobbvrVrRecenter(void)
 
 extern "C" IDirect3D8 *WINAPI Direct3DCreate8(UINT SDKVersion)
 {
+	// psobbvr: VR Enabled is off, so none of the mod's rendering applies.
+	if (flat::active)
+		return flat::Create(SDKVersion);
+
 #ifndef D3D8TO9NOLOG
 	static bool LogMessageFlag = true;
 

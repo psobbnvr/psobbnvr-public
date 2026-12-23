@@ -26,6 +26,8 @@
 //                    ; the headset IPD x world_scale instead)
 //   cross_eye=0      ; 1 = left-eye image on the right half (cross-eye
 //                    ;     viewing); 0 = left on left (parallel viewing)
+//   alternate_eyes=1 ; each draw starts with the eye the last one ended on
+//                    ;     (psobbvr_eyestate.hpp); 0 = always the left
 
 #include <cmath>
 #include <cstdio>
@@ -35,8 +37,10 @@
 #include <windows.h>
 #include <d3d9.h>
 
+#include "psobbvr_perf.hpp"
 #include "psobbvr_probe.hpp"
 #include "psobbvr_d3d9ex.hpp"
+#include "psobbvr_eyestate.hpp"
 #include "psobbvr_resolution.hpp"
 #include "psobbvr_namelabel.hpp"
 #include "psobbvr_vr.hpp"
@@ -44,6 +48,8 @@
 #include "psobbvr_cullfov.hpp"
 #include "psobbvr_log.hpp"
 #include "psobbvr_settings.hpp"
+#include "psobbvr_shadowmap.hpp"
+#include "psobbvr_smoothcam.hpp"
 #include "psobbvr_textsnap.hpp"
 
 namespace stereo {
@@ -79,14 +85,24 @@ inline UINT eye_width = 0, eye_height = 0;    // ONE eye's size in pixels
 // SetRenderTarget, BindHudLayer, the FinishFrame composite, target release.
 inline bool wide_bound = false;
 
+// The view drawn last, 2 * picture + eye (see ForEachView).
+inline int last_view = 0;
+
 // Per-frame cache of both eyes' view/projection (BeginEye runs per draw per
 // eye). Invalidated when an input changes: game_view/game_proj capture,
 // each gamecam::Apply, and frame end (fresh WaitPoses pose).
-inline D3DMATRIX cached_eye_view[2];
+// The views are also per picture and, with the smooth camera, different for
+// what goes with the player or a hand (smoothcam::Frame).
+inline D3DMATRIX cached_eye_view[vrmod::kMaxPictures][smoothcam::FRAMES][2];
 inline D3DMATRIX cached_eye_proj[2];
 inline uint32_t eye_cache_stamp = 1;   // bump = invalidate
 inline uint32_t eye_cache_seen = 0;    // stamp the cache was built at
 inline void InvalidateEyeCache() { eye_cache_stamp++; }
+// The views for the piece of a character that is being drawn (smoothcam::OBJECT),
+// and the correction they were made for (smoothbodies::Correction::serial), 0 =
+// none. A slot of its own: it changes with every piece, the ones above do not.
+inline D3DMATRIX object_view[vrmod::kMaxPictures][2];
+inline unsigned object_view_seen = 0;
 
 // On a D3D9Ex device the wide target is created shareable; this is its
 // shared handle, which the VR backend opens on its D3D11 device.
@@ -121,8 +137,8 @@ inline HANDLE menu_shared_handle = nullptr;
 inline bool menu_below_cleared = false;
 inline bool menu_below_drawn = false;
 // Screen rects (640x480 UI space) of the 2D draws routed to the above
-// texture in the current BeginScene pass (only content drawn earlier in
-// the same pass lies beneath a later draw). A draw sitting on them stays
+// texture in the current scene (only content drawn earlier in
+// it lies beneath a later draw). A draw sitting on them stays
 // above too, or it would be buried behind that content (e.g. a popup's
 // selection bar).
 struct MenuRect { float x0, y0, x1, y1; };
@@ -139,7 +155,7 @@ inline std::vector<MenuRect> menu_float_accum;
 // quad; everything else lies flat on the backdrop. The current frame
 // accumulates into _accum; routing tests against _ref, built from earlier
 // frames and slightly inflated, so every draw of a frame decides the same
-// way (the game draws the screen twice per tick with differing bounds).
+// way (the game draws the character twice per tick with differing bounds).
 // _full = 3D happened with unknown extent (vertex-buffer draw, or a corner
 // behind the near plane): treat as the whole screen.
 inline MenuRect menu_3d_accum = {};
@@ -156,9 +172,7 @@ inline MenuRect menu_3d_ref = {};
 inline bool menu_3d_ref_valid = false;
 inline bool menu_3d_ref_full = false;
 // Set once a real 3D draw (non-RHW, perspective) ran in the current
-// BeginScene pass: 2D routes below before it and above after. Reset per
-// pass, since each of the game's two passes per tick redraws its backdrop
-// first.
+// scene: 2D routes below before it and above after. Reset per scene.
 inline bool menu_seen_3d = false;
 // True while the below target is bound: ApplyHudLayerAlpha leaves the
 // draw alone there (the below quad is opaque).
@@ -367,11 +381,12 @@ inline bool MenuNoteNonRhwDraw() {
     return resolution::last_game_viewport.Width > (DWORD)resolution::kGameWidth;
 }
 
-// Called at BeginScene: resets the per-pass routing state (the game
-// renders two passes per tick, each redrawing its backdrop first).
+// Called at BeginScene: resets the per-scene routing state.
 inline void OnBeginScenePass() {
     menu_seen_3d = false;
     menu_above_rects.clear();
+    last_view = 0;
+    smoothcam::OnSceneStart(VrDrives() && !MenuLockActive() && !BurstActive() && !warp_active);
 }
 
 inline void LoadConfig() {
@@ -381,6 +396,7 @@ inline void LoadConfig() {
     strcat_s(path, "\\psobbvr.ini");
     enabled = settings::GetInt("stereo", "enabled", 1, path) != 0;
     cross_eye = settings::GetInt("stereo", "cross_eye", 0, path) != 0;
+    eyestate::alternate = settings::GetInt("stereo", "alternate_eyes", 1, path) != 0;
     char value[32];
     if (settings::GetString("stereo", "separation", "", value, sizeof(value), path)) {
         const float parsed = (float)atof(value);
@@ -405,6 +421,7 @@ inline void ReleaseTargets() {
     if (wide_ds) { wide_ds->Release(); wide_ds = nullptr; }
     wide_shared_handle = nullptr;  // owned by the surface, not closed here
     wide_bound = false;
+    eyestate::Forget();  // a Reset follows, or another device
     InvalidateEyeCache();
     if (hud_rt) { hud_rt->Release(); hud_rt = nullptr; }
     if (hud_tex) { hud_tex->Release(); hud_tex = nullptr; }
@@ -423,6 +440,7 @@ inline void ReleaseTargets() {
     if (game_ds) { game_ds->Release(); game_ds = nullptr; }
     if (flush_query) { flush_query->Release(); flush_query = nullptr; }
     eye_width = eye_height = 0;
+    smoothcam::slots = smoothcam::count = 1;
     device = nullptr;
     create_failed = false;
     composited = false;
@@ -437,7 +455,7 @@ inline void AttachToVr() {
     if (!vrmod::Get()->Ready() || wide_shared_handle == nullptr || wide_rt == nullptr)
         return;
     // One double-wide texture plus the per-eye size; the backend slices it.
-    vrmod::Get()->AttachEyeTextures(wide_shared_handle, eye_width, eye_height);
+    vrmod::Get()->AttachEyeTextures(wide_shared_handle, eye_width, eye_height, smoothcam::slots);
     // The HUD texture must come after the eyes (the backend reuses their
     // swapchain format). A backend without quad layers declines.
     if (hud_shared_handle != nullptr && hud_rt != nullptr)
@@ -481,13 +499,32 @@ inline bool EnsureTargets(IDirect3DDevice9* dev) {
     const bool shareable = d3d9ex::active;
     const D3DFORMAT rt_format = shareable ? D3DFMT_A8R8G8B8 : bb_desc.Format;
     {
-        HRESULT hr_rt = dev->CreateRenderTarget(eye_width * 2, bb_desc.Height, rt_format,
-                                                D3DMULTISAMPLE_NONE, 0, FALSE, &wide_rt,
-                                                shareable ? &wide_shared_handle : nullptr);
-        HRESULT hr_ds = SUCCEEDED(hr_rt)
-            ? dev->CreateDepthStencilSurface(eye_width * 2, bb_desc.Height, ds_format,
-                                             D3DMULTISAMPLE_NONE, 0, TRUE, &wide_ds, nullptr)
-            : D3D_OK;
+        // Smooth camera: several pictures stacked, or one if the card
+        // cannot hold them.
+        UINT stacked = shareable ? (UINT)smoothcam::SlotsWanted() : 1;
+        HRESULT hr_rt = E_FAIL, hr_ds = E_FAIL;
+        for (;;) {
+            hr_rt = dev->CreateRenderTarget(eye_width * 2, bb_desc.Height * stacked, rt_format,
+                                            D3DMULTISAMPLE_NONE, 0, FALSE, &wide_rt,
+                                            shareable ? &wide_shared_handle : nullptr);
+            hr_ds = SUCCEEDED(hr_rt)
+                ? dev->CreateDepthStencilSurface(eye_width * 2, bb_desc.Height * stacked, ds_format,
+                                                 D3DMULTISAMPLE_NONE, 0, TRUE, &wide_ds, nullptr)
+                : D3D_OK;
+            if (stacked == 1 || (SUCCEEDED(hr_rt) && SUCCEEDED(hr_ds)))
+                break;
+            diag::Log("smoothcam: no eye target for %u pictures (rt=0x%08X ds=0x%08X) - one per update",
+                      stacked, hr_rt, hr_ds);
+            if (wide_rt) { wide_rt->Release(); wide_rt = nullptr; }
+            if (wide_ds) { wide_ds->Release(); wide_ds = nullptr; }
+            wide_shared_handle = nullptr;
+            smoothcam::slots_refused = (int)stacked;
+            stacked = 1;
+        }
+        smoothcam::slots = smoothcam::count = (int)stacked;
+        if (stacked > 1)
+            diag::Log("smoothcam: %u pictures per game update (target %ux%u)", stacked,
+                      eye_width * 2, bb_desc.Height * stacked);
         if (FAILED(hr_rt) || FAILED(hr_ds)) {
             diag::Log("stereo: wide target creation FAILED rt=0x%08X ds=0x%08X (%ux%u fmt=%d dsfmt=%d shareable=%d)",
                       hr_rt, hr_ds, eye_width * 2, bb_desc.Height, rt_format, ds_format, shareable ? 1 : 0);
@@ -565,7 +602,11 @@ inline void ComputeVrEyeView(int eye, D3DMATRIX& eye_view) {
     if (gamecam::DrivesView()) {
         D3DMATRIX eye_to_head, head_world;
         vrmod::Get()->GetEyeToHead(eye, eye_to_head);
-        gamecam::GetWorldFromHead(head_world);
+        if (!smoothcam::blended)
+            gamecam::GetWorldFromHead(head_world);
+        else  // a character's piece has no head of its own: the scene's (ObjectView moves it)
+            head_world = smoothcam::world_from_head[smoothcam::picture]
+                                                   [smoothcam::frame < smoothcam::FRAMES ? smoothcam::frame : smoothcam::WORLD];
         eye_view = vrmod::RigidInverse(vrmod::Multiply(eye_to_head, head_world));
     } else {
         D3DMATRIX append;
@@ -610,8 +651,12 @@ inline void BindWideTarget(IDirect3DDevice9* dev) {
         return;
     dev->SetRenderTarget(0, wide_rt);
     dev->SetDepthStencilSurface(wide_ds);
+    eyestate::ForgetViewport();
     wide_bound = true;
 }
+
+// Where the current picture starts in the target, in rows.
+inline UINT PictureTop() { return (UINT)smoothcam::picture * eye_height; }
 
 // Place a game-space viewport into one eye's half, clamped inside it (the
 // title screen can size one from the double-wide window, and an
@@ -624,7 +669,25 @@ inline void SetEyeViewport(IDirect3DDevice9* dev, D3DVIEWPORT9 vp, int eye) {
     if (vp.Width == 0 || vp.Height == 0)
         return;
     vp.X += (DWORD)(eye * eye_width);
-    dev->SetViewport(&vp);
+    vp.Y += PictureTop();
+    eyestate::SetViewport(dev, vp);
+}
+
+// The current picture's view for a piece of a character on its way: the scene's,
+// after the move from where the piece is now to where the picture has it. Where
+// that is the same place it is the scene's own view, bit for bit. Made for all
+// pictures and eyes at the piece's first draw, from the views in the cache.
+inline const D3DMATRIX& ObjectView(int eye) {
+    if (object_view_seen != smoothbodies::correction.serial) {
+        object_view_seen = smoothbodies::correction.serial;
+        for (int k = 0; k < smoothcam::count; k++)
+            for (int e = 0; e < 2; e++) {
+                const D3DMATRIX& view = cached_eye_view[k][smoothcam::WORLD][e];
+                object_view[k][e] = smoothbodies::correction.whole[k]
+                                        ? view : vrmod::Multiply(smoothbodies::correction.moved[k], view);
+            }
+    }
+    return object_view[smoothcam::picture][eye];
 }
 
 // Select one eye for the next draw: its half of the wide target by
@@ -632,16 +695,19 @@ inline void SetEyeViewport(IDirect3DDevice9* dev, D3DVIEWPORT9 vp, int eye) {
 // per-eye view and headset projection; other passes (ortho, RHW UI) keep
 // the game's matrices and render identically in both eyes.
 inline void BeginEye(IDirect3DDevice9* dev, int eye) {
+    PERF_EYE();
     BindWideTarget(dev);
+    eyestate::last_eye = eye;
     const LONG ex = (LONG)(eye * eye_width);  // this eye's half origin
+    const DWORD ey = PictureTop();
     const bool vr = VrDrives();
     if (vr && IsPerspective(game_proj)) {
         if (GameViewportIsBoxed()) {
             // 3D-rendered UI (the radar): keep the game's own camera and
             // projection (its polygons are in world coordinates), and place
             // its box per eye with the same mapping the RHW UI gets.
-            dev->SetTransform(D3DTS_VIEW, &game_view);
-            dev->SetTransform(D3DTS_PROJECTION, &game_proj);
+            eyestate::SetTransform(dev, D3DTS_VIEW, game_view);
+            eyestate::SetTransform(dev, D3DTS_PROJECTION, game_proj);
             const D3DVIEWPORT9& gvp = resolution::last_game_viewport;
             float sx, ox, sy, oy;
             vrmod::Get()->GetHudRemap(eye, eye_width, eye_height, sx, ox, sy, oy);
@@ -654,30 +720,49 @@ inline void BeginEye(IDirect3DDevice9* dev, int eye) {
             if (x + w > (LONG)eye_width) w = (LONG)eye_width - x;
             if (y + h > (LONG)eye_height) h = (LONG)eye_height - y;
             if (w > 0 && h > 0) {
-                D3DVIEWPORT9 box = { (DWORD)(x + ex), (DWORD)y, (DWORD)w, (DWORD)h,
+                D3DVIEWPORT9 box = { (DWORD)(x + ex), (DWORD)y + ey, (DWORD)w, (DWORD)h,
                                      gvp.MinZ, gvp.MaxZ };
-                dev->SetViewport(&box);
+                eyestate::SetViewport(dev, box);
             }
             return;
         }
         // The headset projection needs the full eye half as viewport, even
         // when the game shrinks its own (80,0 560x365 with the menu open).
         // Only the game's depth range is kept.
-        D3DVIEWPORT9 full = { (DWORD)ex, 0, eye_width, eye_height, 0.0f, 1.0f };
+        D3DVIEWPORT9 full = { (DWORD)ex, ey, eye_width, eye_height, 0.0f, 1.0f };
         if (current_viewport.Width != 0) {
             full.MinZ = current_viewport.MinZ;
             full.MaxZ = current_viewport.MaxZ;
         }
-        dev->SetViewport(&full);
-        if (eye_cache_seen != eye_cache_stamp) {
+        eyestate::SetViewport(dev, full);
+        if (eye_cache_seen != eye_cache_stamp || smoothcam::views_stale) {
+            const int drawn = smoothcam::picture;
+            const int drawn_frame = smoothcam::frame;
             for (int e = 0; e < 2; e++) {
-                ComputeVrEyeView(e, cached_eye_view[e]);
+                for (int k = 0; k < smoothcam::count; k++) {
+                    smoothcam::picture = k;
+                    for (int f = 0; f < smoothcam::FRAMES; f++) {
+                        smoothcam::frame =
+                            f == smoothcam::LEFT_HAND || f == smoothcam::RIGHT_HAND
+                                ? smoothcam::HandFrame(f - smoothcam::LEFT_HAND)
+                            : f == smoothcam::SHIELD && !smoothcam::shield_moves ? smoothcam::OWN : f;
+                        ComputeVrEyeView(e, cached_eye_view[k][f][e]);
+                    }
+                }
                 ComputeVrEyeProj(e, game_proj, cached_eye_proj[e]);
             }
+            smoothcam::picture = drawn;
+            smoothcam::frame = drawn_frame;
             eye_cache_seen = eye_cache_stamp;
+            smoothcam::views_stale = false;
+            object_view_seen = 0;
         }
-        dev->SetTransform(D3DTS_VIEW, &cached_eye_view[eye]);
-        dev->SetTransform(D3DTS_PROJECTION, &cached_eye_proj[eye]);
+        const D3DMATRIX& view = smoothcam::frame == smoothcam::OBJECT
+                                    ? ObjectView(eye)
+                                    : cached_eye_view[smoothcam::picture][smoothcam::frame][eye];
+        eyestate::SetTransform(dev, D3DTS_VIEW, view);
+        eyestate::SetTransform(dev, D3DTS_PROJECTION, cached_eye_proj[eye]);
+        shadowmap::OnEyeView(dev, eye, view);
         return;
     }
     if (current_viewport.Width != 0) {
@@ -685,15 +770,16 @@ inline void BeginEye(IDirect3DDevice9* dev, int eye) {
     } else {
         // No game viewport seen yet: never fall through to the wide
         // target's default viewport (it spans BOTH halves).
-        D3DVIEWPORT9 half = { (DWORD)ex, 0, eye_width, eye_height, 0.0f, 1.0f };
-        dev->SetViewport(&half);
+        D3DVIEWPORT9 half = { (DWORD)ex, ey, eye_width, eye_height, 0.0f, 1.0f };
+        eyestate::SetViewport(dev, half);
     }
     if (vr)  // non-perspective pass: undo a possible per-eye projection left
-        dev->SetTransform(D3DTS_PROJECTION, &game_proj);
+        eyestate::SetTransform(dev, D3DTS_PROJECTION, game_proj);
     D3DMATRIX eye_view = game_view;
     if (enabled)  // stereo toggled off on a double-wide backbuffer: no offset
         eye_view._41 += (eye == 0 ? +separation : -separation) * 0.5f;
-    dev->SetTransform(D3DTS_VIEW, &eye_view);
+    eyestate::SetTransform(dev, D3DTS_VIEW, eye_view);
+    shadowmap::OnEyeView(dev, eye, eye_view);
 }
 
 // True when screen-space UI vertices get the per-eye virtual-screen remap
@@ -722,11 +808,11 @@ inline const void* RemapHudVertices(int eye, const void* data, UINT vertex_count
     uint8_t* vertex = hud_scratch.data();
     // Pretransformed vertices are in wide-target pixels (the viewport only
     // clips them), so the right eye needs an explicit x offset.
-    const float ex = (float)(eye * eye_width);
+    const float ex = (float)(eye * eye_width), ey = (float)PictureTop();
     for (UINT i = 0; i < vertex_count; i++, vertex += stride) {
         float* xy = reinterpret_cast<float*>(vertex);
         xy[0] = xy[0] * sx + ox + ex;
-        xy[1] = xy[1] * sy + oy;
+        xy[1] = xy[1] * sy + oy + ey;
     }
     return hud_scratch.data();
 }
@@ -931,12 +1017,13 @@ inline void BindHudLayer(IDirect3DDevice9* dev, bool boxed, bool mark_drawn,
     }
     dev->SetRenderTarget(0, menu_below_bound ? menu_rt : hud_rt);
     dev->SetDepthStencilSurface(hud_ds);
+    eyestate::ForgetViewport();
     wide_bound = false;  // next BeginEye re-binds the wide target
     if (menu_below_bound) {
         if (!menu_below_cleared) {
             menu_below_cleared = true;
             D3DVIEWPORT9 full = { 0, 0, hud_width, hud_height, 0.0f, 1.0f };
-            dev->SetViewport(&full);
+            eyestate::SetViewport(dev, full);
             dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0xFF000000, 1.0f, 0);
         }
         if (mark_drawn)
@@ -945,7 +1032,7 @@ inline void BindHudLayer(IDirect3DDevice9* dev, bool boxed, bool mark_drawn,
         if (!hud_cleared) {
             hud_cleared = true;
             D3DVIEWPORT9 full = { 0, 0, hud_width, hud_height, 0.0f, 1.0f };
-            dev->SetViewport(&full);
+            eyestate::SetViewport(dev, full);
             dev->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, 0x00000000, 1.0f, 0);
         }
         if (mark_drawn)
@@ -960,18 +1047,18 @@ inline void BindHudLayer(IDirect3DDevice9* dev, bool boxed, bool mark_drawn,
                              gvp.MinZ, gvp.MaxZ };
         if (box.Width > 0 && box.Height > 0 &&
             box.X + box.Width <= hud_width && box.Y + box.Height <= hud_height)
-            dev->SetViewport(&box);
+            eyestate::SetViewport(dev, box);
         // The pass's private camera arrived through the normal SetTransform
         // slots, so game_view/game_proj hold it right now.
-        dev->SetTransform(D3DTS_VIEW, &game_view);
-        dev->SetTransform(D3DTS_PROJECTION, &game_proj);
+        eyestate::SetTransform(dev, D3DTS_VIEW, game_view);
+        eyestate::SetTransform(dev, D3DTS_PROJECTION, game_proj);
     } else {
         D3DVIEWPORT9 full = { 0, 0, hud_width, hud_height, 0.0f, 1.0f };
         if (current_viewport.Width != 0) {
             full.MinZ = current_viewport.MinZ;
             full.MaxZ = current_viewport.MaxZ;
         }
-        dev->SetViewport(&full);
+        eyestate::SetViewport(dev, full);
     }
 }
 
@@ -1367,7 +1454,7 @@ inline const void* ProjectLabelVertices(int eye, const void* data,
         if (pw < 1e-3f)
             return nullptr;  // behind this eye
         v[0] = (px / pw * 0.5f + 0.5f) * eye_width + (float)(eye * eye_width);
-        v[1] = (0.5f - py / pw * 0.5f) * eye_height;
+        v[1] = (0.5f - py / pw * 0.5f) * eye_height + (float)PictureTop();
         float z = pz / pw;
         if (z < 0.0f) z = 0.0f;
         if (z > 0.9999f) z = 0.9999f;
@@ -1421,7 +1508,7 @@ inline const void* ProjectCombatTextVertices(int eye, const void* data,
             return nullptr;  // behind this eye
         // + eye half origin: RHW pixels are wide-target absolute.
         v[0] = (px / pw * 0.5f + 0.5f) * eye_width + (float)(eye * eye_width);
-        v[1] = (0.5f - py / pw * 0.5f) * eye_height;
+        v[1] = (0.5f - py / pw * 0.5f) * eye_height + (float)PictureTop();
         float z = pz / pw;
         if (z < 0.0f) z = 0.0f;
         if (z > 0.9999f) z = 0.9999f;
@@ -1695,7 +1782,8 @@ inline const void* ScreenFillVertices(int eye, const void* data, UINT vertex_cou
         float* v = reinterpret_cast<float*>(vertex);
         v[0] = (float)(eye * eye_width) +
                (v[0] < resolution::kGameWidth * 0.5f ? 0.0f : (float)eye_width);
-        v[1] = v[1] < resolution::kGameHeight * 0.5f ? 0.0f : (float)eye_height;
+        v[1] = (float)PictureTop() +
+               (v[1] < resolution::kGameHeight * 0.5f ? 0.0f : (float)eye_height);
         v[2] = 0.0f;
         v[3] = 1.0f;
     }
@@ -1831,8 +1919,10 @@ inline UINT LetterboxShadeVertices(int eye, bool top, DWORD argb) {
     const float r_edge = top ? (r_out < 0.0f ? r_out : 0.0f)
                              : (r_out > (float)eye_height ? r_out : (float)eye_height);
     const float x0 = (float)(eye * eye_width), x1 = x0 + (float)eye_width;
+    const float y0 = (float)PictureTop();  // the viewport clips what reaches past the picture
     UINT n = 0;
     auto pair = [&](float r, float a) {
+        r += y0;
         const DWORD c = ((DWORD)(a * 255.0f + 0.5f) << 24) | rgb;
         shade_strip[n++] = {x0, r, 0.0f, 1.0f, c};
         shade_strip[n++] = {x1, r, 0.0f, 1.0f, c};
@@ -1893,14 +1983,9 @@ inline const void* ReprojectEffectVertices(int eye, const void* data,
     // warp entry instead of cpu_view (see the warp block).
     const D3DMATRIX& unproject_view =
         (warp_active && gamecam::DrivesView()) ? warp_view : cpu_view;
-    D3DMATRIX eye_view, eye_proj;
-    ComputeVrEyeView(eye, eye_view);
-    ComputeVrEyeProj(eye, last_persp_proj, eye_proj);
     // Two passes: game screen -> world for every vertex first (the
     // upright rebuild needs the quad's centre), then world -> eye clip.
     const D3DMATRIX cam = vrmod::RigidInverse(unproject_view);  // view->world
-    const D3DMATRIX to_clip = vrmod::Multiply(eye_view, eye_proj);
-    const float* m = &to_clip._11;
 
     const auto* src = static_cast<const uint8_t*>(data);
     effect_scratch.assign(src, src + size_t(vertex_count) * stride);
@@ -1979,6 +2064,22 @@ inline const void* ReprojectEffectVertices(int eye, const void* data,
             }
         }
     }
+    // In a picture between two updates, a glow at the player's hand stays
+    // with the hand.
+    if (smoothcam::blended && smoothcam::frame == smoothcam::WORLD && vertex_count > 0) {
+        float centre[3] = {};
+        for (UINT i = 0; i < vertex_count; i++) {
+            const float* v = reinterpret_cast<const float*>(effect_scratch.data() + size_t(i) * stride);
+            for (int c = 0; c < 3; c++)
+                centre[c] += v[c] / (float)vertex_count;
+        }
+        smoothcam::frame = smoothcam::GlowFrame(centre);
+    }
+    D3DMATRIX eye_view, eye_proj;
+    ComputeVrEyeView(eye, eye_view);
+    ComputeVrEyeProj(eye, last_persp_proj, eye_proj);
+    const D3DMATRIX to_clip = vrmod::Multiply(eye_view, eye_proj);
+    const float* m = &to_clip._11;
     // Pass 2: world -> this eye's clip -> wide-target pixels.
     vertex = effect_scratch.data();
     for (UINT i = 0; i < vertex_count; i++, vertex += stride) {
@@ -1995,16 +2096,50 @@ inline const void* ReprojectEffectVertices(int eye, const void* data,
         if (z > 0.9999f) z = 0.9999f;  // keep extreme-range sprites drawable
         // + eye half origin: RHW pixels are wide-target absolute.
         v[0] = (cx / cw * 0.5f + 0.5f) * eye_width + (float)(eye * eye_width);
-        v[1] = (0.5f - cy / cw * 0.5f) * eye_height;
+        v[1] = (0.5f - cy / cw * 0.5f) * eye_height + (float)PictureTop();
         v[2] = z;
         v[3] = 1.0f / cw;
     }
     return effect_scratch.data();
 }
 
-// Issue one draw/clear into both eye halves. Leaves the right eye's
-// viewport and matrices set; the next duplicated call selects its own. The
-// callable receives the eye index (per-eye call sites use it).
+// Runs fn(eye) for every eye of every picture (smoothcam::picture says
+// which), starting where the last draw ended.
+template <typename Fn>
+inline void ForEachView(Fn&& fn) {
+    const int views = 2 * smoothcam::count;
+    if (views == 2) {
+        const int first = eyestate::FirstEye();
+        fn(first);
+        fn(first ^ 1);
+        return;
+    }
+    const bool back = eyestate::alternate && last_view == views - 1;
+    for (int i = 0; i < views; i++) {
+        const int v = back ? views - 1 - i : i;
+        smoothcam::picture = v >> 1;
+        last_view = v;
+        fn(v & 1);
+    }
+    smoothcam::picture = 0;
+}
+
+// The same with one eye only.
+template <typename Fn>
+inline void ForEachPicture(Fn&& fn) {
+    for (int k = 0; k < smoothcam::count; k++) {
+        smoothcam::picture = k;
+        last_view = 2 * k;
+        fn(0);
+    }
+    smoothcam::picture = 0;
+}
+
+// Issue one draw/clear into both eye halves, starting with the eye the last
+// one ended on (eyestate::FirstEye). Leaves the second eye's viewport and
+// matrices set; the next duplicated call selects its own. The callable
+// receives the eye index (per-eye call sites use it) and must not depend on
+// which eye comes first.
 //
 // hud marks screen-space UI draws (RHW): identical UI in both eyes does not
 // fuse under the asymmetric VR frustums, so with VR it goes on the virtual
@@ -2014,56 +2149,62 @@ inline const void* ReprojectEffectVertices(int eye, const void* data,
 template <typename CallFn>
 inline void Duplicate(IDirect3DDevice9* dev, CallFn&& call, bool hud = false,
                       bool hud_remappable = false, bool world_rhw = false) {
+    PERF_DUPLICATE();
     if (!EnsureTargets(dev))
         return call(0);
+    smoothcam::NoteDraw(world_rhw || hud);
     if (world_rhw && VrDrives()) {
         // CPU-projected world sprite, re-projected per eye at the call
         // site: clip to the eye's full half with the game's depth range.
-        for (int eye = 0; eye < 2; eye++) {
+        ForEachView([&](int eye) {
             BeginEye(dev, eye);
-            D3DVIEWPORT9 full = { (DWORD)(eye * eye_width), 0,
+            D3DVIEWPORT9 full = { (DWORD)(eye * eye_width), PictureTop(),
                                   eye_width, eye_height, 0.0f, 1.0f };
             if (current_viewport.Width != 0) {
                 full.MinZ = current_viewport.MinZ;
                 full.MaxZ = current_viewport.MaxZ;
             }
-            dev->SetViewport(&full);
+            eyestate::SetViewport(dev, full);
             call(eye);
-        }
+        });
         return;
     }
     if (hud && VrDrives()) {
         if (hud_remappable) {
-            for (int eye = 0; eye < 2; eye++) {
+            ForEachView([&](int eye) {
                 BeginEye(dev, eye);
                 // Remapped UI can leave the game's viewport: clip to the
                 // eye's full half with the game's depth range.
-                D3DVIEWPORT9 full = { (DWORD)(eye * eye_width), 0,
+                D3DVIEWPORT9 full = { (DWORD)(eye * eye_width), PictureTop(),
                                       eye_width, eye_height, 0.0f, 1.0f };
                 if (current_viewport.Width != 0) {
                     full.MinZ = current_viewport.MinZ;
                     full.MaxZ = current_viewport.MaxZ;
                 }
-                dev->SetViewport(&full);
+                eyestate::SetViewport(dev, full);
                 call(eye);
-            }
+            });
             return;
         }
-        BeginEye(dev, 0);  // non-remappable: left eye only, never doubled
-        call(0);
+        ForEachPicture([&](int eye) {  // non-remappable: left eye only, never doubled
+            BeginEye(dev, eye);
+            call(eye);
+        });
         return;
     }
     // Developer-build perf diagnostic: 1 = left eye only; other values
     // render both.
     if (vrmod::config.one_eye_debug == 1) {
-        BeginEye(dev, 0);
-        call(0);
+        ForEachPicture([&](int eye) {
+            BeginEye(dev, eye);
+            call(eye);
+        });
         return;
     }
-    for (int eye = 0; eye < 2; eye++) {
+    ForEachView([&](int eye) {
         BeginEye(dev, eye);
         call(eye);
-    }
+    });
 }
 
 // The darkening (see LetterboxShadeVertices): one band per bar draw.
@@ -2092,6 +2233,7 @@ inline void FinishFrame() {
     if ((!enabled && !double_wide) || composited || device == nullptr || wide_rt == nullptr)
         return;
     composited = true;  // even on partial failure, don't retry this frame
+    PERF_PIECE(PresentStart);  // also when the overlay calls this
 
     IDirect3DSurface9* backbuffer = nullptr;
     const HRESULT hr_bb = device->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &backbuffer);
@@ -2104,6 +2246,7 @@ inline void FinishFrame() {
 
     const HRESULT hr_rt = device->SetRenderTarget(0, backbuffer);
     device->SetDepthStencilSurface(game_ds);
+    eyestate::ForgetViewport();
     wide_bound = false;  // the backbuffer is bound now
 
     const LONG half = (LONG)bb_desc.Width / 2;
@@ -2111,8 +2254,9 @@ inline void FinishFrame() {
     RECT right_half = { half, 0, (LONG)bb_desc.Width, (LONG)bb_desc.Height };
     // Both eyes live in the wide target's halves; cross-eye layout puts the
     // LEFT eye's image on the RIGHT half of the window.
-    RECT eye_src[2] = { { 0, 0, (LONG)eye_width, (LONG)eye_height },
-                        { (LONG)eye_width, 0, (LONG)(eye_width * 2), (LONG)eye_height } };
+    LONG top = 0;
+    RECT eye_src[2] = { { 0, top, (LONG)eye_width, top + (LONG)eye_height },
+                        { (LONG)eye_width, top, (LONG)(eye_width * 2), top + (LONG)eye_height } };
     const RECT& left_src = eye_src[cross_eye ? 1 : 0];
     const RECT& right_src = eye_src[cross_eye ? 0 : 1];
     const HRESULT hr_l = device->StretchRect(wide_rt, &left_src, backbuffer, &left_half, D3DTEXF_LINEAR);
@@ -2162,6 +2306,19 @@ inline void FinishFrame() {
 inline void OnFrameEnd() {
     composited = false;
     paused = false;
+    smoothcam::OnFrameEnd();
+    // Smooth camera: once the display's refresh rate is known, the target
+    // gets the size it needs; the next draw creates it. Never a smaller one:
+    // that would only save memory, and the HUD goes with the target and is
+    // gone for a moment.
+    if (smoothcam::slots > 1 && vrmod::Get()->WantedPictures() > 0) {
+        const int wanted = smoothcam::SlotsWanted();
+        if (wanted > smoothcam::slots && wanted != smoothcam::slots_refused) {
+            diag::Log("smoothcam: the display needs %d pictures per game update, the target holds %d",
+                      wanted, smoothcam::slots);
+            ReleaseTargets();
+        }
+    }
     ScreenFillFrameEnd();
     LetterboxFrameEnd();
     // Fresh WaitPoses pose (and possibly a fresh menu anchor) next frame.
@@ -2259,30 +2416,40 @@ inline void OnFrameEnd() {
 
 // Wait for the GPU to finish the eye targets before the VR backend submits
 // them from D3D11 (shared D3D9 surfaces have no cross-API sync). Event
-// query with a bounded 50 ms spin.
-inline void FlushForVr() {
+// query with a bounded 50 ms spin. False when it ran out: the pictures are
+// not finished.
+inline bool FlushForVr() {
     if (device == nullptr)
-        return;
+        return true;
     if (flush_query == nullptr &&
         FAILED(device->CreateQuery(D3DQUERYTYPE_EVENT, &flush_query)))
-        return;
+        return true;
     flush_query->Issue(D3DISSUE_END);
     const DWORD deadline = GetTickCount() + 50;
     while (flush_query->GetData(nullptr, 0, D3DGETDATA_FLUSH) == S_FALSE) {
         if (GetTickCount() > deadline) {
             probe::Log("stereo: VR flush timed out");
-            break;
+            return false;
         }
         Sleep(0);
     }
+    return true;
 }
+
+// When the present update began (OnUpdateStart), for the time its work takes.
+// Between Present and BeginScene the game only waits for its next update.
+inline LARGE_INTEGER update_start = {};
+inline void OnUpdateStart() { QueryPerformanceCounter(&update_start); }
 
 // The per-frame VR tail, called from Present after the composite: flush the
 // eye targets, submit them, then block for the next frame's head pose.
 inline void VrEndOfFrame() {
     if (!VrDrives() || wide_rt == nullptr)
         return;
-    FlushForVr();
+    PERF_PIECE(GpuWait);
+    const bool finished = FlushForVr();
+    PERF_SAMPLE_GPU();
+    PERF_NEXT(PresentStart);
     // Hide the HUD quad on frames that drew nothing into it.
     vrmod::Get()->SetHudLayerVisible(hud_drawn && HudLayerActive());
     // Tell the backend which menu quads have fresh content, and drop the
@@ -2294,7 +2461,20 @@ inline void VrEndOfFrame() {
     was_driving = driving;
     vrmod::Get()->SetMenuLayerState(menu_below_drawn && MenuLockActive(),
                                     hud_drawn && MenuLockActive());
-    vrmod::Get()->SubmitFrame();
+    vrmod::Get()->SetPictureCount(smoothcam::count);
+    if (update_start.QuadPart != 0) {
+        LARGE_INTEGER now, rate;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&rate);
+        vrmod::Get()->NoteUpdateWork((double)(now.QuadPart - update_start.QuadPart) /
+                                     (double)rate.QuadPart);
+        update_start.QuadPart = 0;
+    }
+    PERF_NEXT(Submit);
+    // The smooth camera's thread keeps the last good update up instead.
+    if (finished || smoothcam::slots < 2)
+        vrmod::Get()->SubmitFrame();
+    PERF_NEXT(WaitPoses);
     vrmod::Get()->WaitPoses();
 }
 

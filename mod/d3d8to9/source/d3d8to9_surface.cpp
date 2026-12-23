@@ -91,9 +91,18 @@ HRESULT STDMETHODCALLTYPE Direct3DSurface8::GetDesc(D3DSURFACE_DESC8 *pDesc)
 }
 HRESULT STDMETHODCALLTYPE Direct3DSurface8::LockRect(D3DLOCKED_RECT *pLockedRect, const RECT *pRect, DWORD Flags)
 {
+	PERF_CALL(CallLock);
+	PERF_NOTE(D3DSURFACE_DESC Desc = {};
+		ProxyInterface->GetDesc(&Desc);
+		perf::NoteWrite(perf::WriteSurface, PerfMarkOf(Device, this),
+			perf::TextureBytes(Desc.Format, pRect != nullptr ? pRect->right - pRect->left : Desc.Width,
+				pRect != nullptr ? pRect->bottom - pRect->top : Desc.Height),
+			Flags, _AddressOfReturnAddress(),
+			[&] { return perf::WriteInfo{ Desc.Width, Desc.Height, (DWORD)Desc.Format, (DWORD)Desc.Pool, Desc.Usage }; }));
 	return ProxyInterface->LockRect(pLockedRect, pRect, Flags);
 }
 HRESULT STDMETHODCALLTYPE Direct3DSurface8::UnlockRect()
 {
+	PERF_CALL(CallLock);
 	return ProxyInterface->UnlockRect();
 }

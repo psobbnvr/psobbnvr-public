@@ -135,6 +135,31 @@ struct Config {
     // head of the list. 0 = never, 1 = under Wine / Proton only, 2 = on
     // any system.
     int layer_pad = 1;
+    // Smooth camera (experimental, OpenXR backend): several pictures per game
+    // update, with the camera part of the way from the last update's place
+    // to this one's, each for the moment the headset shows it. A thread of
+    // the backend's hands them over at the display's refresh rate, whatever
+    // it is. 0 = off: one picture per update and the frame loop on the game
+    // thread. 1 = as many pictures as the refresh rate needs, up to
+    // kMaxPictures. 2 and up = at most that many (each is then shown for
+    // two refreshes, or more, when the rate needs more). On or off is fixed
+    // at launch.
+    int smooth_camera = 0;
+    // Live switch while smooth_camera is on: false = draw the update's own
+    // picture only (the thread still runs and shows it until the next).
+    bool smooth_between = true;
+    // With the smooth camera: the hands, what they hold and the arms move in
+    // every picture too, not only once per update (psobbvr_smoothcam.hpp).
+    bool smooth_arms = false;
+    // Which of an update's pictures shows the hands at the moment the game acts
+    // on: 0 = the last, those before it show where the hands were; 1 = the first,
+    // those after it are predicted further, which overshoots at a quick stop.
+    float smooth_arms_reach = 0.0f;
+    // With the smooth camera: the listed enemies and NPCs move and turn in every
+    // picture (psobbvr_smoothbodies.hpp). 0 = off. 1 = the body glides, its limbs
+    // move 30 times a second. 2 = the limbs move in every picture too, except far
+    // away.
+    int smooth_characters = 0;
     // Show a message box when VR fails to start at launch. 0 = log only
     // and run flat; the PSOBBVR_QUIET environment variable also suppresses
     // it.
@@ -196,7 +221,7 @@ struct Config {
     //       debug view)
     int game_camera = 1;
     // After a map change: 1 = the takeover drives the view through its
-    // ~0.4 s warm-up window (yaw snapping to the facing, under the arrival
+    // ~0.3 s warm-up window (yaw snapping to the facing, under the arrival
     // fade), 0 = nothing is written until the window ends (the game's own
     // camera shows meanwhile). See gamecam::SETTLE_APPLIES.
     bool warmup_drive = true;
@@ -256,6 +281,18 @@ struct Config {
     // behind the Clip Distance setting, psobbvr_drawdist.hpp). >1 =
     // further; 1 (or 0) = stock.
     float draw_distance_scale = 4.0f;
+    // The light of the game's detailed shadows (psobbvr_shadowmap.hpp): its
+    // angle from overhead and the way the shadows fall (0 = +z, 90 = +x),
+    // degrees; the side of the square it covers, units; how dark the shadows
+    // are.
+    float detail_shadow_tilt_deg = 22.0f;
+    float detail_shadow_dir_deg = 45.0f;
+    float detail_shadow_size = 300.0f;
+    float detail_shadow_darkness = 0.65f;
+    // Developer-build comparisons (not in the ini): 0 = the pass as the
+    // renderer treated it without that module / the game's own light.
+    bool shadow_fix = true;
+    bool shadow_own_light = true;
     // Route the game's per-object screen-edge visibility tests through its
     // distance-only path while the takeover drives (psobbvr_objvis.hpp),
     // so objects don't vanish at the headset view's edges. Range only: a
@@ -719,15 +756,8 @@ struct Config {
     // EmptyHandOffset): 1 = where it holds a weapon, so it does not turn when
     // one is equipped or put away; 0 = on the bare hand's frame.
     int bare_hand_on_line = 1;
-    // Closing the character's fist around the held weapon (IK arms on):
-    // 0/1, and the shaping amounts in cm.
-    int hand_close = 1;
-    float hand_close_gap_cm = 1.0f;
-    float hand_close_reach_cm = 4.0f;
-    float hand_close_cap_cm = 2.0f;
-    float hand_close_fade_cm = 3.0f;
-    // Fitting the hand to the held weapon in place of the fist closing (IK
-    // arms on, psobbvr_handfit.hpp): 0/1. Where no finger angle (no thumb
+    // Fitting the hand to the held weapon (IK arms on,
+    // psobbvr_handfit.hpp): 0/1. Where no finger angle (no thumb
     // slide) clears the weapon: 1 = the fingers (thumb) stay as the game has
     // them, 0 = the least bad angle (slide), taken only among the angles
     // (slides) up to the limit share (0..1) of the most they may open (slide);
@@ -971,6 +1001,10 @@ struct ControllerState {
     bool menu[2] = {};
 };
 
+// Most pictures one game update can hold (Config::smooth_camera).
+constexpr int kMaxPictures = 4;
+
+
 class VRInterface {
 public:
     virtual ~VRInterface() {}
@@ -986,8 +1020,75 @@ public:
     // CreateRenderTarget on the D3D9Ex device): 2*eye_width x eye_height,
     // left eye in the left half. Called again whenever the target is
     // recreated (device reset).
+    // With the smooth camera the target is `pictures` such pairs stacked,
+    // each eye_height tall: picture 0, the update's own, at the top, then
+    // the ones between the last update and this in the order of time.
     virtual bool AttachEyeTextures(HANDLE shared_wide,
-                                   UINT eye_width, UINT eye_height) = 0;
+                                   UINT eye_width, UINT eye_height,
+                                   int pictures = 1) = 0;
+
+    // Smooth camera: what the last WaitPoses planned for the update about to
+    // be drawn, from the display refreshes that will show it: how many
+    // pictures (1 to the attached count; it varies from update to update
+    // when the refresh rate is no multiple of the game's), and where picture
+    // `picture` stands on the way from the last update's camera (0) to this
+    // one's (1). In time the pictures run 1, 2, ..., then 0, the last. Ask for
+    // a fraction only to place that picture's camera by it: an update for
+    // which none was asked counts as a single picture for all its refreshes.
+    virtual int PlannedPictures() { return 1; }
+    virtual float PictureFraction(int /*picture*/) { return 1.0f; }
+
+    // Smooth camera: how many stacked pictures the display's refresh rate
+    // needs at most, for the size of the eye target. 0 = not known yet.
+    virtual int WantedPictures() { return 0; }
+
+    // Smooth camera: shows each picture for at least `refreshes` refreshes of
+    // the display, for fewer pictures where drawing them costs too much. 0 =
+    // as the refresh rate needs. May change at any time and counts from the
+    // next plan on; the camera's way stays even across the change.
+    // WantedPictures does not follow it.
+    virtual void SetPictureDivider(int /*refreshes*/) {}
+
+    // Smooth camera: whether the HUD, the menus and the panels are drawn into
+    // the eyes' pictures (the default), or go to the headset software as layers.
+    virtual void SetQuadPainting(bool /*on*/) {}
+
+    // Smooth camera: whether the HUD, where the HUD lock places it, moves at
+    // every refresh of the display (the default) or once per update.
+    virtual void SetHudSmoothing(bool /*on*/) {}
+
+    // Smooth camera: the display time an update stands for, in seconds; what
+    // moves by itself between two updates moves by this much time. 0 = none,
+    // go by the clock.
+    virtual double UpdateSpan() const { return 0.0; }
+
+
+    // Smooth camera: how long the update about to be submitted took, from its
+    // BeginScene until the card was done with it (the game's own wait for
+    // the next update lies outside). The pictures per second follow it unless
+    // SetPictureGovernor turned that off. Once per update, before
+    // SubmitFrame.
+    virtual void NoteUpdateWork(double /*seconds*/) {}
+    virtual void SetPictureGovernor(bool /*on*/) {}
+
+    // Smooth camera: how many pictures the next SubmitFrame holds: the
+    // planned number, or 1 for a single picture shown for all the refreshes
+    // the plan had for this update.
+    virtual void SetPictureCount(int /*count*/) {}
+
+    // Smooth camera: the head pose picture `picture` is drawn from, as
+    // GetHeadPose (row-vector, tracking space, game units), located for the
+    // time that picture will be shown. Picture 0 is GetHeadPose's own. False
+    // when there is none; the caller then draws no picture between.
+    virtual bool GetPictureHead(int picture, D3DMATRIX &out) {
+        return picture == 0 && GetHeadPose(out);
+    }
+
+    // Smooth camera: a hand's grip pose for picture `picture`, as GetHandPose,
+    // but where the controller is a set time before that picture is shown. The
+    // time is the same for every picture, so the hand moves as evenly as the
+    // refreshes come. False when there is none; the hand is GetHandPose's then.
+    virtual bool GetPictureHand(int /*picture*/, int /*hand*/, D3DMATRIX & /*out*/) { return false; }
 
     // Submit the frame in the eye texture. The caller must have flushed
     // the D3D9 work first.

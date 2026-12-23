@@ -4,7 +4,7 @@
 // culling covers the wider headset view instead of the narrow flat cone.
 //
 // The projection builder 0x0082EBC8 takes its FOV as the immediate float
-// 1.1333333f (0x3F911112) pushed at nine call sites; a smaller divisor
+// 1.1333333f (0x3F911112) pushed at each call site; a smaller divisor
 // gives a wider angle. The cull cone (rebuilt by 0x004D4374) and the
 // screen-projection scale at 0xAF02D8 all derive from it, so scaling it
 // keeps the game's math consistent. The rendered view is unaffected: the
@@ -22,12 +22,14 @@
 
 namespace cullfov {
 
-// The 4-byte float inside each "68 12 11 91 3f" push.
+// The 4-byte float inside each "68 12 11 91 3f" push. One more push, at
+// 0x00502885, is not here: it is the field of view of the shadow map's own
+// light, which culls nothing, and widening it only spreads the map thinner.
 constexpr float ORIGINAL_DIVISOR = 1.1333333f;
 constexpr uintptr_t SITES[] = {
     0x004D2AC3, 0x004D3B80, 0x004D411C, 0x004D4247,  // camera-update variants
     0x004EB41E,                                       // secondary view
-    0x00502526, 0x00502886,                           // game-mode setups
+    0x00502526,                                       // game-mode setup
     0x0078DE32,                                       // startup path
     0x00804A5D,                                       // engine helper
 };

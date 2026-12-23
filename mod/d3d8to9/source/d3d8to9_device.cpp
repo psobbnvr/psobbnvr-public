@@ -8,6 +8,8 @@
 #include "psobbvr_probe.hpp"
 #include "psobbvr_resolution.hpp"
 #include "psobbvr_stereo.hpp"
+#include "psobbvr_eyestate.hpp"
+#include "psobbvr_perf.hpp"
 #include "psobbvr_d3d9ex.hpp"
 #include "psobbvr_log.hpp"
 #include "psobbvr_gamecam.hpp"
@@ -17,6 +19,8 @@
 #include "psobbvr_swingind.hpp"
 #include "psobbvr_hotbarmark.hpp"
 #include "psobbvr_objvis.hpp"
+#include "psobbvr_smoothbodies.hpp"
+#include "psobbvr_shadowmap.hpp"
 #include "psobbvr_trail.hpp"
 #include "psobbvr_particlepool.hpp"
 #include "psobbvr_trim.hpp"
@@ -24,7 +28,6 @@
 #include "psobbvr_weapongrip.hpp"
 #include "psobbvr_hands.hpp"
 #include "psobbvr_ikarms.hpp"
-#include "psobbvr_handclose.hpp"
 #include "psobbvr_handfit.hpp"
 #include "psobbvr_targetaim.hpp"
 #include "psobbvr_gunfire.hpp"
@@ -44,6 +47,7 @@ struct VertexShaderInfo
 	IDirect3DVertexShader9 *Shader = nullptr;
 	IDirect3DVertexDeclaration9 *Declaration = nullptr;
 };
+
 
 Direct3DDevice8::Direct3DDevice8(Direct3D8 *d3d, IDirect3DDevice9 *ProxyInterface, DWORD BehaviorFlags, D3DFORMAT ZBufferFormat, BOOL EnableZBufferDiscarding) :
 	D3D(d3d), ProxyInterface(ProxyInterface), ZBufferDiscarding(EnableZBufferDiscarding)
@@ -145,6 +149,8 @@ ULONG STDMETHODCALLTYPE Direct3DDevice8::Release()
 
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::TestCooperativeLevel()
 {
+	PERF_CALL(CallOther);
+	PERF_NOTE(perf::Count(perf::Query));
 	return ProxyInterface->TestCooperativeLevel();
 }
 UINT STDMETHODCALLTYPE Direct3DDevice8::GetAvailableTextureMem()
@@ -284,11 +290,36 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::Reset(D3DPRESENT_PARAMETERS8 *pPresen
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::Present(const RECT *pSourceRect, const RECT *pDestRect, HWND hDestWindowOverride, const RGNDATA *pDirtyRegion)
 {
 	UNREFERENCED_PARAMETER(pDirtyRegion);
+	PERF_PIECE(PresentStart);
 
 	// psobbvr: composite the stereo eyes if the dinput8 overlay has not
 	// already done so this frame.
 	stereo::FinishFrame();
 
+
+	// psobbvr: game ticks drawn or skipped (the game's frame skip leaves out
+	// Present) since the last Present; 0 for a repeated Present.
+	const int Ticks = TicksSincePresent;
+	TicksSincePresent = 0;
+	if (Ticks > 0)
+	{
+		// psobbvr: what answers the update that just ran while this frame's
+		// poses still stand: what this Present shows of it, which from
+		// BeginScene would reach the headset a tick later, and what eases on
+		// those poses until VrEndOfFrame brings new ones. The camera first:
+		// the HUD's place in this frame, a recenter or a new area's anchor,
+		// and the tick's step of the smoothed parts of the view.
+		gamecam::Apply(Ticks);
+		ikarms::StepTorsoBeforePoses();
+		// The keyboard panel, the wheel's hold, the swing holds and warp
+		// (psobbvr_controller.hpp), then the sprites and the ring panel drawn
+		// from their state.
+		const bool Driving = gamecam::Enabled() && gamecam::DrivesView();
+		controller::AfterUpdate(Driving);
+		swingind::Update(Driving);
+		wheeldraw::UpdatePanel();
+		hotbarmark::Update(Driving);
+	}
 
 	// psobbvr: draw the swing-timing indicator and the readied-hotkey
 	// highlight over the game's HUD (psobbvr_swingind.hpp,
@@ -297,25 +328,23 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::Present(const RECT *pSourceRect, cons
 	swingind::Draw(ProxyInterface);
 	hotbarmark::Draw(ProxyInterface);
 	stereo::VrEndOfFrame();
+	PERF_NEXT(PresentRest);
 
-	// psobbvr: camera takeover, second write with the fresh pose: the
-	// game's between-frames update (billboards, culling, audio) uses it;
-	// the BeginScene write re-asserts it in case that update rewrote the
-	// camera.
-	gamecam::Apply();
+	// psobbvr: camera takeover again, with the fresh pose. The BeginScene
+	// write re-asserts it before the next update.
+	gamecam::Apply(0);
 	stereo::InvalidateEyeCache();  // the pose the eye views build from moved
 
 	probe::OnPresent();
 
 
+	PERF_NEXT(PresentReal);
 	const HRESULT hr = ProxyInterface->Present(pSourceRect, pDestRect, hDestWindowOverride, nullptr);
+	PERF_NEXT(PresentRest);
 	stereo::OnFrameEnd();
 	// psobbvr: keep the root matrix the bones were posed with this frame
 	// for next tick's mag updates (psobbvr_objvis.hpp).
 	objvis::OnFrameEnd();
-	// psobbvr: the spell wheel's per-frame state, once per presented frame
-	// (psobbvr_wheel.hpp; BeginScene runs twice per frame).
-	wheel::Tick();
 	return HandlePresentResult(hr);
 }
 // psobbvr: PSO exits with the "display properties changed" dialog when
@@ -398,6 +427,8 @@ void Direct3DDevice8::RememberPresentParameters(const D3DPRESENT_PARAMETERS &Pre
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetBackBuffer(UINT iBackBuffer, D3DBACKBUFFER_TYPE Type, IDirect3DSurface8 **ppBackBuffer)
 {
+	PERF_CALL(CallOther);
+	PERF_NOTE(perf::Count(perf::Query));
 	if (ppBackBuffer == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -427,6 +458,7 @@ void STDMETHODCALLTYPE Direct3DDevice8::GetGammaRamp(D3DGAMMARAMP *pRamp)
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreateTexture(UINT Width, UINT Height, UINT Levels, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DTexture8 **ppTexture)
 {
+	PERF_CALL(CallOther);
 	if (ppTexture == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -520,6 +552,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreateCubeTexture(UINT EdgeLength, UI
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreateVertexBuffer(UINT Length, DWORD Usage, DWORD FVF, D3DPOOL Pool, IDirect3DVertexBuffer8 **ppVertexBuffer)
 {
+	PERF_CALL(CallOther);
 	if (ppVertexBuffer == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -541,6 +574,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreateVertexBuffer(UINT Length, DWORD
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreateIndexBuffer(UINT Length, DWORD Usage, D3DFORMAT Format, D3DPOOL Pool, IDirect3DIndexBuffer8 **ppIndexBuffer)
 {
+	PERF_CALL(CallOther);
 	if (ppIndexBuffer == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -562,6 +596,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreateIndexBuffer(UINT Length, DWORD 
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreateRenderTarget(UINT Width, UINT Height, D3DFORMAT Format, D3DMULTISAMPLE_TYPE MultiSample, BOOL Lockable, IDirect3DSurface8 **ppSurface)
 {
+	PERF_CALL(CallOther);
 	if (ppSurface == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -602,6 +637,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreateDepthStencilSurface(UINT Width,
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreateImageSurface(UINT Width, UINT Height, D3DFORMAT Format, IDirect3DSurface8 **ppSurface)
 {
+	PERF_CALL(CallOther);
 #ifndef D3D8TO9NOLOG
 	LOG << "Redirecting '" << "IDirect3DDevice8::CreateImageSurface" << "(" << this << ", " << Width << ", " << Height << ", " << Format << ", " << ppSurface << ")' ..." << std::endl;
 #endif
@@ -633,6 +669,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreateImageSurface(UINT Width, UINT H
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::CopyRects(IDirect3DSurface8 *pSourceSurface, const RECT *pSourceRectsArray, UINT cRects, IDirect3DSurface8 *pDestinationSurface, const POINT *pDestPointsArray)
 {
+	PERF_CALL(CallOther);
+	PERF_NOTE(NoteSurfaceWrite(this, perf::WriteCopy, pDestinationSurface, _AddressOfReturnAddress()));
 	if (pSourceSurface == nullptr || pDestinationSurface == nullptr || pSourceSurface == pDestinationSurface)
 		return D3DERR_INVALIDCALL;
 
@@ -725,6 +763,9 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::CopyRects(IDirect3DSurface8 *pSourceS
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::UpdateTexture(IDirect3DBaseTexture8 *pSourceTexture, IDirect3DBaseTexture8 *pDestinationTexture)
 {
+	PERF_CALL(CallOther);
+	PERF_NOTE(perf::NoteWrite(perf::WriteCopy, MarkOf(pDestinationTexture), 0, 0, _AddressOfReturnAddress(),
+		[] { return perf::WriteInfo{}; }));
 	if (pSourceTexture == nullptr || pDestinationTexture == nullptr || pSourceTexture->GetType() != pDestinationTexture->GetType())
 		return D3DERR_INVALIDCALL;
 
@@ -752,6 +793,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::UpdateTexture(IDirect3DBaseTexture8 *
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetFrontBuffer(IDirect3DSurface8 *pDestSurface)
 {
+	PERF_CALL(CallOther);
 	if (pDestSurface == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -760,6 +802,9 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetFrontBuffer(IDirect3DSurface8 *pDe
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetRenderTarget(IDirect3DSurface8 *pRenderTarget, IDirect3DSurface8 *pNewZStencil)
 {
+	PERF_CALL(CallOther);
+	PERF_NOTE(perf::Count(perf::RenderTarget);
+		NoteSurfaceWrite(this, perf::WriteTarget, pRenderTarget, _AddressOfReturnAddress()));
 	HRESULT hr;
 
 	if (pRenderTarget != nullptr)
@@ -775,8 +820,10 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetRenderTarget(IDirect3DSurface8 *pR
 		// psobbvr: binding the main target (the real backbuffer, which
 		// GetRenderTarget hands out, or the wide eye target itself) resumes
 		// eye mirroring; binding anything else pauses it for the game's own
-		// render-to-texture pass (the lobby's reflection maps, 1024x1024 +
-		// 128x128 every frame when the GRAPHICCTRL quality enables them).
+		// render-to-texture pass: the shadow map with Shadow detail on
+		// (0x00502741; 1024x1024, or 512x512 at the middle setting), and with
+		// Advanced Effect on a 128x128 copy of the screen (0x00501E49) and
+		// some areas' reflection (0x00505D86, 0x005065BB; screen size).
 		IDirect3DSurface9 *const target9 = pRenderTargetImpl->GetProxyInterface();
 		bool is_main_target =
 			target9 != nullptr && target9 == stereo::wide_rt;
@@ -791,10 +838,14 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetRenderTarget(IDirect3DSurface8 *pR
 			}
 		}
 		stereo::paused = !is_main_target;
+		// psobbvr: the start or the end of the game's shadow pass, if this is
+		// its target (psobbvr_shadowmap.hpp).
+		shadowmap::OnTargetBound(!is_main_target, stereo::enabled || stereo::double_wide);
 		// psobbvr: whatever is bound here is no longer our binding of the
 		// wide target - the next BeginEye re-binds it.
 		stereo::wide_bound = false;
 		hr = ProxyInterface->SetRenderTarget(0, target9);
+		eyestate::ForgetViewport();
 		if (FAILED(hr))
 			return hr;
 	}
@@ -822,6 +873,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetRenderTarget(IDirect3DSurface8 *pR
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetRenderTarget(IDirect3DSurface8 **ppRenderTarget)
 {
+	PERF_CALL(CallOther);
+	PERF_NOTE(perf::Count(perf::Query));
 	if (ppRenderTarget == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -834,7 +887,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetRenderTarget(IDirect3DSurface8 **p
 	// psobbvr: while draws are mirrored into the eye targets, the game must
 	// keep believing it renders to the backbuffer - hand that back instead
 	// of whichever eye target happens to be bound. The game captures this
-	// around its reflection-map passes (lobby) and restores it afterwards;
+	// around its render-to-texture passes and restores it afterwards;
 	// SetRenderTarget recognizes the backbuffer as "restore the main
 	// target" and resumes eye mirroring.
 	if (SurfaceInterface == stereo::wide_rt)
@@ -854,6 +907,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetRenderTarget(IDirect3DSurface8 **p
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetDepthStencilSurface(IDirect3DSurface8 **ppZStencilSurface)
 {
+	PERF_CALL(CallOther);
+	PERF_NOTE(perf::Count(perf::Query));
 	if (ppZStencilSurface == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -879,6 +934,14 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetDepthStencilSurface(IDirect3DSurfa
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::BeginScene()
 {
+	// psobbvr: the per-frame work below runs once per game tick: the game's
+	// frame routine (0x80030C) issues one BeginScene, right after Present and
+	// before the tick's update. The ImGui panel draws in a scene of its own,
+	// marked by passthrough, which must not count as a tick.
+	if (resolution::passthrough)
+		return ProxyInterface->BeginScene();
+	stereo::OnUpdateStart();
+	PERF_PIECE(Begin);
 	// psobbvr: game hooks, installed once on the first frame. Each is
 	// unconditional and gated per call or per frame inside its module.
 	// Null-guard on the game's texture-bind helper, a loading-screen crash
@@ -922,10 +985,16 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::BeginScene()
 	// psobbvr: the TakeHit hook behind the melee hit pulse and the hit
 	// census (psobbvr_haptics.hpp).
 	haptics::Install();
+	// psobbvr: smooth camera - whose draw it is, by the class tables of
+	// enemies and NPCs (psobbvr_smoothbodies.hpp); swapped once
+	// smooth_characters is on.
+	smoothbodies::OnScene(smoothcam::slots > 1, [] {
+		return !stereo::paused && !stereo::GameViewportIsBoxed() && !shadowmap::PassOpen() && !resolution::passthrough;
+	});
 	// psobbvr: the camera takeover writes the head pose into the game's
 	// camera object, after the developer tools' memory holds (the takeover
-	// wins).
-	gamecam::Apply();
+	// wins). Nothing eases here: Present stepped this tick.
+	gamecam::Apply(0);
 	stereo::InvalidateEyeCache();  // the pose the eye views build from moved
 	// psobbvr: head trim - recompute the character head point after Apply
 	// so written_this_frame is this frame's (psobbvr_trim.hpp).
@@ -933,21 +1002,21 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::BeginScene()
 	// psobbvr: part-identity census + hand markers (psobbvr_partmap.hpp);
 	// also after Apply.
 	partmap::OnFrame();
-	// psobbvr: weapon-on-grip per-pass state (weapon slot pointer + this
+	// psobbvr: weapon-on-grip per-tick state (weapon slot pointer + this
 	// frame's grip pose); after Apply so WorldFromTracking uses this
-	// frame's takeover pose.
+	// frame's takeover pose. A melee weapon's place depends on whether IK
+	// arms pose the hands this frame.
+	weapongrip::ik_poses_hands = ikarms::Active();
 	weapongrip::OnFrame();
-	// psobbvr: VR hands capture/replay per-pass state; after weapongrip
+	// psobbvr: VR hands capture/replay per-tick state; after weapongrip
 	// so the hand-bone stash validity flags are fresh.
 	hands::OnFrame();
 	// psobbvr: IK arms targets for this frame (psobbvr_ikarms.hpp); after
 	// weapongrip (the grip tuple) and Apply (the takeover pose).
 	ikarms::OnFrame();
-	// psobbvr: the fist closing around the held weapon (IK arms): after the
-	// weapon module (snapshot, seat), the hands' mesh capture state and the
-	// IK arms' active state it reads. fithand::Step runs closefist::Step
-	// unchanged unless [vr] hand_fit is on, when the hand fit
-	// (psobbvr_handfit.hpp) takes the closing's place.
+	// psobbvr: the hand fitted to the held weapon (IK arms,
+	// psobbvr_handfit.hpp): after the weapon module (snapshot, seat), the
+	// hands' mesh capture state and the IK arms' active state it reads.
 	fithand::Step();
 	// psobbvr: this frame's aim yaw for the target-selection facing swap;
 	// after weapongrip (current_is_gun) and Apply (gaze/anchor).
@@ -968,31 +1037,41 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::BeginScene()
 	// (psobbvr_drawdist.hpp) - data-only float writes, applied whenever VR
 	// is enabled (area loads read them on non-gameplay frames).
 	drawdist::OnFrame();
+	// psobbvr: the game's Shadow detail setting (psobbvr_shadowmap.hpp) -
+	// here, on the game's thread, before this frame's shadow pass.
+	shadowmap::OnFrame();
+	// psobbvr: the spell wheel's game-tick clock (psobbvr_wheel.hpp); before
+	// the controller, whose fire requests count from it.
+	wheel::Tick();
 	// psobbvr: controller -> game input mapping (psobbvr_controller.hpp).
 	// Before movement::OnFrame so the right-stick turn-rate override is in
 	// place when it refreshes the standing-rate immediate.
 	controller::OnFrame(gamecam::Enabled() && gamecam::DrivesView());
 	// psobbvr: swing-timing indicator state (psobbvr_swingind.hpp) - after
-	// the controller, whose swing and hold state it reads.
+	// the controller, to take note of a swing on the tick it fired; Present
+	// updates it again after the game's update and draws it.
 	swingind::Update(gamecam::Enabled() && gamecam::DrivesView());
 	// psobbvr: the spell wheel's ring panel and hand icon state
 	// (psobbvr_wheel_draw.hpp) - after the controller, which runs the
 	// wheel's input side.
 	wheeldraw::Update();
-	// psobbvr: readied-hotkey highlight state (psobbvr_hotbarmark.hpp).
-	hotbarmark::Update(gamecam::Enabled() && gamecam::DrivesView());
 	// psobbvr: VR locomotion shaping - scaled turn speed + backwards walking
 	// (psobbvr_movement.hpp); reverts to stock when the takeover stops.
 	movement::OnFrame(gamecam::Enabled());
-	// psobbvr: menu world-lock - each BeginScene pass re-arms the "2D goes
-	// below the 3D" routing (the game renders two passes per tick and each
-	// redraws its backdrop before its 3D content).
+	// psobbvr: menu world-lock - each scene re-arms the "2D goes below the
+	// 3D" routing (the backdrop is drawn before the 3D content).
 	stereo::OnBeginScenePass();
+	eyestate::BeginUpdate();
 	return ProxyInterface->BeginScene();
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::EndScene()
 {
-	// psobbvr: VR hands fallback for a pass without a 2D draw, and the
+	// psobbvr: the panel's scene, see BeginScene.
+	if (resolution::passthrough)
+		return ProxyInterface->EndScene();
+	PERF_PIECE(EndScene);
+	TicksSincePresent++;
+	// psobbvr: VR hands fallback for a scene without a 2D draw, and the
 	// spell wheel's hand icon with them (psobbvr_wheel_draw.hpp).
 	hands::OnPassEnd(ProxyInterface);
 	wheeldraw::OnPassEnd(ProxyInterface);
@@ -1000,6 +1079,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::EndScene()
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::Clear(DWORD Count, const D3DRECT *pRects, DWORD Flags, D3DCOLOR Color, float Z, DWORD Stencil)
 {
+	PERF_CALL(CallOther);
+	PERF_NOTE(perf::Count(perf::ClearCall));
 	probe::Log("Clear count=%u flags=0x%X color=0x%08X z=%.2f", Count, Flags, Color, Z);
 	// psobbvr: a clear issued during a boxed 3D-UI pass (the
 	// radar clears its box's depth for its private top-down camera) belongs
@@ -1022,6 +1103,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::Clear(DWORD Count, const D3DRECT *pRe
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetTransform(D3DTRANSFORMSTATETYPE State, const D3DMATRIX *pMatrix)
 {
+	PERF_CALL(CallMatrix);
+	PERF_NOTE(perf::NoteMatrix(State));
 	if (probe::enabled && pMatrix != nullptr &&
 	    (State == D3DTS_VIEW || State == D3DTS_PROJECTION || State == D3DTS_WORLD))
 		// psobbvr: ptr identifies the game's source slot (VIEW comes from
@@ -1030,6 +1113,35 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetTransform(D3DTRANSFORMSTATETYPE St
 			State == D3DTS_VIEW ? "VIEW" : State == D3DTS_PROJECTION ? "PROJ" : "WORLD", pMatrix,
 			pMatrix->_11, pMatrix->_22, pMatrix->_33, pMatrix->_34,
 			pMatrix->_41, pMatrix->_42, pMatrix->_43, pMatrix->_44);
+
+	// psobbvr: a walk of the body that only poses its arms (psobbvr_smootharms.hpp)
+	// draws nothing; the drawing walk after it sets every matrix again.
+	if (smootharms::Taking())
+		return D3D_OK;
+
+	// psobbvr: the shadow map's pass (psobbvr_shadowmap.hpp). Its view and
+	// projection come through the scene's slots but are the light's: they
+	// are neither the head's to replace nor the scene's to remember. Of the
+	// world matrices only the held weapon's change, so its shadow is where
+	// it is held.
+	D3DMATRIX shadow_matrix;
+	if (pMatrix != nullptr && !resolution::passthrough && shadowmap::PassOpen())
+	{
+		if (State == D3DTS_VIEW || State == D3DTS_PROJECTION)
+			pMatrix = shadowmap::PassTransform(ProxyInterface, State, pMatrix);
+		else if (State == D3DTS_WORLD && weapongrip::SubstituteWorld(*pMatrix, shadow_matrix, false))
+			pMatrix = &shadow_matrix;
+		eyestate::ForgetTransform(State);
+		return ProxyInterface->SetTransform(State, pMatrix);
+	}
+	// psobbvr: the shadow map laid on a ground mesh. BeginEye sets the
+	// matrix again for each eye; this one fits the view the game has set.
+	if (State == D3DTS_TEXTURE1 && pMatrix != nullptr && !resolution::passthrough &&
+	    shadowmap::ReceiverOpen())
+	{
+		shadow_matrix = shadowmap::OnReceiver(*pMatrix, stereo::game_view);
+		pMatrix = &shadow_matrix;
+	}
 
 	// psobbvr: head trim - test each world placement against the character's
 	// head sphere; the world-space draw paths consult the result.
@@ -1044,12 +1156,21 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetTransform(D3DTRANSFORMSTATETYPE St
 		// psobbvr: arm hide, head height and the part census - full matrix
 		// + the game's call site (psobbvr_partmap.hpp).
 		partmap::OnWorldTransform(*pMatrix, _ReturnAddress(), Boxed);
+		// psobbvr: smooth camera - whether it is a model that travels with
+		// the player, such as the shield (psobbvr_smoothcam.hpp).
+		smoothcam::OnWorldTransform(*pMatrix, _ReturnAddress(), Boxed);
+		// psobbvr: smooth camera - a model of a listed character begins, or
+		// its root's place (psobbvr_smoothbodies.hpp).
+		smoothbodies::OnWorldTransform(*pMatrix, static_cast<const uintptr_t *>(_AddressOfReturnAddress()));
 		// psobbvr: while the weapon object's bracketed draw runs, re-seat
 		// its part matrices onto the controller grip pose
 		// (psobbvr_weapongrip.hpp). Boxed radar/menu passes are passed in
 		// too (twin-split learning needs those matrices) but keep the
 		// game's matrices.
-		if (weapongrip::SubstituteWorld(*pMatrix, weapon_reseat, Boxed))
+		const bool Reseated = weapongrip::SubstituteWorld(*pMatrix, weapon_reseat, Boxed);
+		if (weapongrip::bracket_open)
+			smoothcam::hand = Reseated ? weapongrip::trail_map_hand : -1;
+		if (Reseated)
 			pMatrix = &weapon_reseat;
 	}
 
@@ -1102,10 +1223,13 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetTransform(D3DTRANSFORMSTATETYPE St
 		stereo::InvalidateEyeCache();
 	}
 
+	eyestate::ForgetTransform(State);
 	return ProxyInterface->SetTransform(State, pMatrix);
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetTransform(D3DTRANSFORMSTATETYPE State, D3DMATRIX *pMatrix)
 {
+	PERF_CALL(CallMatrix);
+	PERF_NOTE(perf::Count(perf::Query));
 	// psobbvr: while stereo runs, the device's view state holds a per-eye
 	// offset matrix; report the game's own view matrix instead.
 	if (State == D3DTS_VIEW && pMatrix != nullptr && stereo::enabled && !resolution::passthrough)
@@ -1123,10 +1247,15 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetTransform(D3DTRANSFORMSTATETYPE St
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::MultiplyTransform(D3DTRANSFORMSTATETYPE State, const D3DMATRIX *pMatrix)
 {
+	eyestate::ForgetTransform(State);
+	PERF_CALL(CallMatrix);
+	PERF_NOTE(perf::NoteMatrix(State));
 	return ProxyInterface->MultiplyTransform(State, pMatrix);
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetViewport(const D3DVIEWPORT8 *pViewport)
 {
+	PERF_CALL(CallMatrix);
+	PERF_NOTE(perf::Count(perf::Viewport));
 	probe::Log("SetViewport %u,%u %ux%u z=%.2f..%.2f",
 		pViewport->X, pViewport->Y, pViewport->Width, pViewport->Height, pViewport->MinZ, pViewport->MaxZ);
 
@@ -1135,8 +1264,12 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetViewport(const D3DVIEWPORT8 *pView
 	// GetViewport keeps the illusion. Our overlay's calls arrive in real
 	// backbuffer pixels already (passthrough) and must not be scaled or
 	// recorded as the game's viewport.
+	// A viewport on a render target of the game's own is in that target's
+	// pixels: not scaled, and not the screen's to record. (The shadow map's
+	// leaves a one-texel border that must stay empty.)
+	const bool Offscreen = stereo::paused && vrmod::config.shadow_fix;
 	D3DVIEWPORT8 ScaledViewport;
-	if (resolution::ScalingActive() && pViewport != nullptr)
+	if (resolution::ScalingActive() && pViewport != nullptr && !Offscreen)
 	{
 		resolution::last_game_viewport = *reinterpret_cast<const D3DVIEWPORT9 *>(pViewport);
 		// psobbvr: menu-open detection for controller stick nav - latches
@@ -1178,22 +1311,26 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetViewport(const D3DVIEWPORT8 *pView
 		}
 	}
 
+	eyestate::ForgetViewport();
 	const HRESULT hr = ProxyInterface->SetViewport(pViewport);
 
 	// psobbvr: remember the game's applied (post-scaling) viewport so stereo
 	// can re-apply it after each eye-target bind (binding a render target
 	// resets the viewport). The overlay's clip viewports (passthrough) are
 	// not the game's.
-	if (SUCCEEDED(hr) && pViewport != nullptr && !resolution::passthrough)
+	if (SUCCEEDED(hr) && pViewport != nullptr && !resolution::passthrough && !Offscreen)
 		stereo::current_viewport = *reinterpret_cast<const D3DVIEWPORT9 *>(pViewport);
 
 	return hr;
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetViewport(D3DVIEWPORT8 *pViewport)
 {
+	PERF_CALL(CallMatrix);
+	PERF_NOTE(perf::Count(perf::Query));
 	// psobbvr: report the viewport in the game's 640x480 space. During
 	// overlay passthrough, report the real one instead.
-	if (resolution::ScalingActive() && pViewport != nullptr)
+	if (resolution::ScalingActive() && pViewport != nullptr &&
+	    !(stereo::paused && vrmod::config.shadow_fix))
 	{
 		*pViewport = *reinterpret_cast<const D3DVIEWPORT8 *>(&resolution::last_game_viewport);
 		return D3D_OK;
@@ -1202,14 +1339,20 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetViewport(D3DVIEWPORT8 *pViewport)
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetMaterial(const D3DMATERIAL8 *pMaterial)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Material));
 	return ProxyInterface->SetMaterial(pMaterial);
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetMaterial(D3DMATERIAL8 *pMaterial)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Query));
 	return ProxyInterface->GetMaterial(pMaterial);
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetLight(DWORD Index, const D3DLIGHT8 *pLight)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::NoteLight(pLight != nullptr ? pLight->Type : 0));
 	if (pLight == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -1229,18 +1372,25 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetLight(DWORD Index, const D3DLIGHT8
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetLight(DWORD Index, D3DLIGHT8 *pLight)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Query));
 	return ProxyInterface->GetLight(Index, pLight);
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::LightEnable(DWORD Index, BOOL Enable)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::NoteLightSwitch(Index, Enable));
 	return ProxyInterface->LightEnable(Index, Enable);
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetLightEnable(DWORD Index, BOOL *pEnable)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Query));
 	return ProxyInterface->GetLightEnable(Index, pEnable);
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetClipPlane(DWORD Index, const float *pPlane)
 {
+	PERF_CALL(CallState);
 	if (pPlane == nullptr || Index >= MAX_CLIP_PLANES)
 		return D3DERR_INVALIDCALL;
 
@@ -1257,6 +1407,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetClipPlane(DWORD Index, float *pPla
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetRenderState(D3DRENDERSTATETYPE State, DWORD Value)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::NoteRenderState(State, Value));
 	HRESULT hr;
 
 	// psobbvr: body-interior culling shadows the game's cull mode so the
@@ -1296,6 +1448,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetRenderState(D3DRENDERSTATETYPE Sta
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetRenderState(D3DRENDERSTATETYPE State, DWORD *pValue)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Query));
 	if (pValue == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -1324,18 +1478,23 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetRenderState(D3DRENDERSTATETYPE Sta
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::BeginStateBlock()
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::StateBlock));
 	if (IsRecordingState)
 		return D3DERR_INVALIDCALL;
 
 	HRESULT hr = ProxyInterface->BeginStateBlock();
 
 	if (SUCCEEDED(hr))
-		IsRecordingState = true;
+		IsRecordingState = eyestate::recording = true;
+	eyestate::Forget();
 
 	return hr;
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::EndStateBlock(DWORD *pToken)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::StateBlock));
 	if (pToken == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -1347,13 +1506,16 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::EndStateBlock(DWORD *pToken)
 	if (SUCCEEDED(hr))
 	{
 		StateBlockTokens.insert(*pToken);
-		IsRecordingState = false;
+		IsRecordingState = eyestate::recording = false;
 	}
+	eyestate::Forget();
 
 	return hr;
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::ApplyStateBlock(DWORD Token)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::StateBlock); perf::ForgetStates());
 	if (Token == 0)
 		return D3DERR_INVALIDCALL;
 
@@ -1364,6 +1526,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::ApplyStateBlock(DWORD Token)
 		return D3D_OK;
 
 	const HRESULT hr = reinterpret_cast<IDirect3DStateBlock9 *>(Token)->Apply();
+	eyestate::Forget();
 	// psobbvr: a state block restores render state behind the wrapper's
 	// back (the overlay does this every frame) - the probe records the cull
 	// mode it left, next to the wrapper's shadow (psobbvr_trim.hpp).
@@ -1377,6 +1540,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::ApplyStateBlock(DWORD Token)
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::CaptureStateBlock(DWORD Token)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::StateBlock));
 	if (Token == 0)
 		return D3DERR_INVALIDCALL;
 
@@ -1390,6 +1555,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::CaptureStateBlock(DWORD Token)
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::DeleteStateBlock(DWORD Token)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::StateBlock));
 	if (Token == 0)
 		return D3DERR_INVALIDCALL;
 
@@ -1407,6 +1574,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::DeleteStateBlock(DWORD Token)
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreateStateBlock(D3DSTATEBLOCKTYPE Type, DWORD *pToken)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::StateBlock));
 #ifndef D3D8TO9NOLOG
 	LOG << "Redirecting '" << "IDirect3DDevice8::CreateStateBlock" << "(" << Type << ", " << pToken << ")' ..." << std::endl;
 #endif
@@ -1434,6 +1603,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetClipStatus(D3DCLIPSTATUS8 *pClipSt
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetTexture(DWORD Stage, IDirect3DBaseTexture8 **ppTexture)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Query));
 	if (ppTexture == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -1478,6 +1649,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetTexture(DWORD Stage, IDirect3DBase
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetTexture(DWORD Stage, IDirect3DBaseTexture8 *pTexture)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::NoteTexture(Stage, pTexture, MarkOf(pTexture)));
 	// psobbvr: head trim tracks the stage-0 binding (identity only).
 	trim::OnSetTexture(Stage, pTexture);
 	if (pTexture == nullptr)
@@ -1504,6 +1677,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetTexture(DWORD Stage, IDirect3DBase
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetTextureStageState(DWORD Stage, D3DTEXTURESTAGESTATETYPE Type, DWORD *pValue)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Query));
 	switch (static_cast<DWORD>(Type))
 	{
 	case D3DTSS_ADDRESSU:
@@ -1532,6 +1707,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetTextureStageState(DWORD Stage, D3D
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetTextureStageState(DWORD Stage, D3DTEXTURESTAGESTATETYPE Type, DWORD Value)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::NoteStageState(Stage, Type, Value));
 	switch (static_cast<DWORD>(Type))
 	{
 	case D3DTSS_ADDRESSU:
@@ -1562,6 +1739,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetTextureStageState(DWORD Stage, D3D
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::ValidateDevice(DWORD *pNumPasses)
 {
+	PERF_CALL(CallOther);
+	PERF_NOTE(perf::Count(perf::Query));
 	return ProxyInterface->ValidateDevice(pNumPasses);
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetInfo(DWORD DevInfoID, void *pDevInfoStruct, DWORD DevInfoStructSize)
@@ -1635,6 +1814,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetInfo(DWORD DevInfoID, void *pDevIn
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetPaletteEntries(UINT PaletteNumber, const PALETTEENTRY *pEntries)
 {
+	PERF_CALL(CallState);
 	if (pEntries == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -1649,6 +1829,7 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetPaletteEntries(UINT PaletteNumber,
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetCurrentTexturePalette(UINT PaletteNumber)
 {
+	PERF_CALL(CallState);
 	if (!IsPaletteSupported)
 		return D3DERR_INVALIDCALL;
 
@@ -1663,6 +1844,19 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetCurrentTexturePalette(UINT *pPalet
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::DrawPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT StartVertex, UINT PrimitiveCount)
 {
+	PERF_CALL(CallDraw);
+	PERF_NOTE(perf::NoteDraw(perf::DrawVb, resolution::IsRhwFvf(probe::current_fvf), PrimitiveCount,
+		resolution::VertexCountForPrimitives(PrimitiveType, PrimitiveCount), 0, 0));
+	if (smootharms::Taking())
+		return D3D_OK;  // psobbvr: see DrawPrimitiveUP
+	// psobbvr: the shadow map takes the character as the game draws it,
+	// whatever the first-person view hides (psobbvr_shadowmap.hpp).
+	if (shadowmap::PassDraw())
+	{
+		probe::Log("DrawPrimitive type=%d prims=%u fvf=0x%X (shadow map)", PrimitiveType, PrimitiveCount, probe::current_fvf);
+		ApplyClipPlanes();
+		return ProxyInterface->DrawPrimitive(PrimitiveType, StartVertex, PrimitiveCount);
+	}
 	// psobbvr: VR hands at the grips - told about every draw BEFORE it
 	// runs; they render at the first 2D (RHW) draw of the pass, once the
 	// 3D scene is complete (psobbvr_hands.hpp).
@@ -1738,6 +1932,18 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::DrawPrimitive(D3DPRIMITIVETYPE Primit
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::DrawIndexedPrimitive(D3DPRIMITIVETYPE PrimitiveType, UINT MinIndex, UINT NumVertices, UINT StartIndex, UINT PrimitiveCount)
 {
+	PERF_CALL(CallDraw);
+	PERF_NOTE(perf::NoteDraw(perf::DrawIndexedVb, resolution::IsRhwFvf(probe::current_fvf), PrimitiveCount, NumVertices, 0, 0));
+	if (smootharms::Taking())
+		return D3D_OK;  // psobbvr: see DrawPrimitiveUP
+	// psobbvr: the shadow map takes the character as the game draws it,
+	// whatever the first-person view hides (psobbvr_shadowmap.hpp).
+	if (shadowmap::PassDraw())
+	{
+		probe::Log("DrawIndexedPrimitive type=%d prims=%u verts=%u fvf=0x%X (shadow map)", PrimitiveType, PrimitiveCount, NumVertices, probe::current_fvf);
+		ApplyClipPlanes();
+		return ProxyInterface->DrawIndexedPrimitive(PrimitiveType, CurrentBaseVertexIndex, MinIndex, NumVertices, StartIndex, PrimitiveCount);
+	}
 	// psobbvr: VR hands at the grips - told about every draw BEFORE it
 	// runs; they render at the first 2D (RHW) draw of the pass, once the
 	// 3D scene is complete (psobbvr_hands.hpp).
@@ -1798,6 +2004,33 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::DrawIndexedPrimitive(D3DPRIMITIVETYPE
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::DrawPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT PrimitiveCount, const void *pVertexStreamZeroData, UINT VertexStreamZeroStride)
 {
+	PERF_CALL(CallDraw);
+	PERF_NOTE(perf::NoteDraw(perf::DrawUp, resolution::IsRhwFvf(probe::current_fvf), PrimitiveCount,
+		resolution::VertexCountForPrimitives(PrimitiveType, PrimitiveCount),
+		resolution::VertexCountForPrimitives(PrimitiveType, PrimitiveCount) * VertexStreamZeroStride, 0));
+	// psobbvr: the shadow map takes the character as the game draws it,
+	// whatever the first-person view hides (psobbvr_shadowmap.hpp).
+	if (shadowmap::PassDraw())
+	{
+		probe::Log("DrawPrimitiveUP type=%d prims=%u stride=%u fvf=0x%X (shadow map)", PrimitiveType, PrimitiveCount, VertexStreamZeroStride, probe::current_fvf);
+		ApplyClipPlanes();
+		return ProxyInterface->DrawPrimitiveUP(PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
+	}
+	// psobbvr: smooth camera - the walks that pose the arms for each picture
+	// keep the strips instead of drawing; the walk that draws takes them up
+	// again, strip by strip (psobbvr_smootharms.hpp).
+	if (smootharms::Taking())
+	{
+		smootharms::Keep(PrimitiveType, PrimitiveCount, pVertexStreamZeroData,
+		                 resolution::VertexCountForPrimitives(PrimitiveType, PrimitiveCount), VertexStreamZeroStride);
+		return D3D_OK;
+	}
+	const int PosedStrip = smootharms::Next(PrimitiveType, PrimitiveCount, VertexStreamZeroStride);
+	// psobbvr: smooth camera - a strip of a listed character's model
+	// (psobbvr_smoothbodies.hpp).
+	smoothbodies::OnStrip(PrimitiveType, resolution::VertexCountForPrimitives(PrimitiveType, PrimitiveCount),
+	                      pVertexStreamZeroData, VertexStreamZeroStride, probe::current_fvf,
+	                      static_cast<const uintptr_t *>(_AddressOfReturnAddress()));
 	// psobbvr: VR hands at the grips - told about every draw BEFORE it
 	// runs; they render at the first 2D (RHW) draw of the pass, once the
 	// 3D scene is complete (psobbvr_hands.hpp).
@@ -1851,6 +2084,11 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::DrawPrimitiveUP(D3DPRIMITIVETYPE Prim
 		pVertexStreamZeroData = hands::SubstituteBandDraw(pVertexStreamZeroData, VertexStreamZeroStride,
 		                                                  resolution::VertexCountForPrimitives(PrimitiveType, PrimitiveCount),
 		                                                  PrimitiveType, PrimitiveCount, probe::current_fvf);
+	// psobbvr: smooth camera - a reshaped hand moves in one piece; the other
+	// strips of the arms have their own vertices for each picture.
+	const int StiffHand = PosedStrip >= 0 ? hands::SubstitutedHand(pVertexStreamZeroData) : -1;
+	const bool PosedArm = PosedStrip >= 0 && StiffHand < 0;
+	const smoothcam::HandScope Stiff(StiffHand >= 0 ? StiffHand : smoothcam::hand);
 	// psobbvr: arm hide (see DrawPrimitive) - the body's strips
 	// come through here.
 	if (!Rhw && !resolution::passthrough && partmap::HideArmDrawNow())
@@ -2017,6 +2255,13 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::DrawPrimitiveUP(D3DPRIMITIVETYPE Prim
 					return;  // sprite behind this eye - skip
 			} else if (HudRemap) {
 				Data = stereo::RemapHudVertices(eye, pVertexStreamZeroData, VertexCount, VertexStreamZeroStride);
+			} else if (PosedArm) {
+				Data = smootharms::Vertices(PosedStrip, smoothcam::picture);
+			} else if (weapongrip::trail_drawn >= 0 && smoothcam::blended && !Rhw) {
+				Data = weapongrip::TrailInPicture(pVertexStreamZeroData, resolution::VertexCountForPrimitives(PrimitiveType, PrimitiveCount), VertexStreamZeroStride);
+			} else {
+				// A strip of a character whose limbs are on their way (psobbvr_smoothbodies.hpp).
+				Data = smoothbodies::Vertices(pVertexStreamZeroData, smoothcam::picture);
 			}
 			ProxyInterface->DrawPrimitiveUP(PrimitiveType, PrimitiveCount, Data, VertexStreamZeroStride);
 		}, Rhw, HudRemap, WorldRhw);
@@ -2036,6 +2281,20 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::DrawPrimitiveUP(D3DPRIMITIVETYPE Prim
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::DrawIndexedPrimitiveUP(D3DPRIMITIVETYPE PrimitiveType, UINT MinVertexIndex, UINT NumVertexIndices, UINT PrimitiveCount, const void *pIndexData, D3DFORMAT IndexDataFormat, const void *pVertexStreamZeroData, UINT VertexStreamZeroStride)
 {
+	PERF_CALL(CallDraw);
+	PERF_NOTE(perf::NoteDraw(perf::DrawIndexedUp, resolution::IsRhwFvf(probe::current_fvf), PrimitiveCount, NumVertexIndices,
+		(MinVertexIndex + NumVertexIndices) * VertexStreamZeroStride,
+		resolution::VertexCountForPrimitives(PrimitiveType, PrimitiveCount) * (IndexDataFormat == D3DFMT_INDEX32 ? 4 : 2)));
+	if (smootharms::Taking())
+		return D3D_OK;  // psobbvr: see DrawPrimitiveUP
+	// psobbvr: the shadow map takes the character as the game draws it,
+	// whatever the first-person view hides (psobbvr_shadowmap.hpp).
+	if (shadowmap::PassDraw())
+	{
+		probe::Log("DrawIndexedPrimitiveUP type=%d prims=%u verts=%u stride=%u fvf=0x%X (shadow map)", PrimitiveType, PrimitiveCount, NumVertexIndices, VertexStreamZeroStride, probe::current_fvf);
+		ApplyClipPlanes();
+		return ProxyInterface->DrawIndexedPrimitiveUP(PrimitiveType, MinVertexIndex, NumVertexIndices, PrimitiveCount, pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
+	}
 	// psobbvr: VR hands at the grips - told about every draw BEFORE it
 	// runs; they render at the first 2D (RHW) draw of the pass, once the
 	// 3D scene is complete (psobbvr_hands.hpp).
@@ -2668,6 +2927,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreateVertexShader(const DWORD *pDecl
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetVertexShader(DWORD Handle)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::VertexFormat));
 	HRESULT hr;
 
 	if ((Handle & 0x80000000) == 0)
@@ -2695,6 +2956,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetVertexShader(DWORD Handle)
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetVertexShader(DWORD *pHandle)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Query));
 	if (pHandle == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -2743,6 +3006,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::DeleteVertexShader(DWORD Handle)
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetVertexShaderConstant(DWORD Register, const void *pConstantData, DWORD ConstantCount)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Shader));
 	return ProxyInterface->SetVertexShaderConstantF(Register, static_cast<const float *>(pConstantData), ConstantCount);
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetVertexShaderConstant(DWORD Register, void *pConstantData, DWORD ConstantCount)
@@ -2785,6 +3050,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetVertexShaderFunction(DWORD Handle,
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetStreamSource(UINT StreamNumber, IDirect3DVertexBuffer8 *pStreamData, UINT Stride)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::NoteStream(StreamNumber, pStreamData != nullptr ? &static_cast<Direct3DVertexBuffer8 *>(pStreamData)->PerfMark : nullptr));
 	IDirect3DVertexBuffer9 *pStreamDataImpl = nullptr;
 	if (pStreamData != nullptr)
 		pStreamDataImpl = static_cast<Direct3DVertexBuffer8 *>(pStreamData)->GetProxyInterface();
@@ -2793,6 +3060,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetStreamSource(UINT StreamNumber, ID
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetStreamSource(UINT StreamNumber, IDirect3DVertexBuffer8 **ppStreamData, UINT *pStride)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Query));
 	if (ppStreamData == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -2812,6 +3081,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetStreamSource(UINT StreamNumber, ID
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetIndices(IDirect3DIndexBuffer8 *pIndexData, UINT BaseVertexIndex)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::NoteIndices(pIndexData != nullptr ? &static_cast<Direct3DIndexBuffer8 *>(pIndexData)->PerfMark : nullptr));
 	if (BaseVertexIndex > 0x7FFFFFFF)
 		return D3DERR_INVALIDCALL;
 
@@ -2829,6 +3100,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetIndices(IDirect3DIndexBuffer8 *pIn
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetIndices(IDirect3DIndexBuffer8 **ppIndexData, UINT *pBaseVertexIndex)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Query));
 	if (ppIndexData == nullptr)
 		return D3DERR_INVALIDCALL;
 
@@ -3327,6 +3600,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::CreatePixelShader(const DWORD *pFunct
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetPixelShader(DWORD Handle)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Shader));
 	const HRESULT hr = ProxyInterface->SetPixelShader(reinterpret_cast<IDirect3DPixelShader9 *>(Handle));
 	if (FAILED(hr))
 		return hr;
@@ -3361,6 +3636,8 @@ HRESULT STDMETHODCALLTYPE Direct3DDevice8::DeletePixelShader(DWORD Handle)
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::SetPixelShaderConstant(DWORD Register, const void *pConstantData, DWORD ConstantCount)
 {
+	PERF_CALL(CallState);
+	PERF_NOTE(perf::Count(perf::Shader));
 	return ProxyInterface->SetPixelShaderConstantF(Register, static_cast<const float *>(pConstantData), ConstantCount);
 }
 HRESULT STDMETHODCALLTYPE Direct3DDevice8::GetPixelShaderConstant(DWORD Register, void *pConstantData, DWORD ConstantCount)

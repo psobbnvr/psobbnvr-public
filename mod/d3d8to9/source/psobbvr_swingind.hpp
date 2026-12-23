@@ -837,6 +837,7 @@ struct HudSpriteScope {
         dev->SetRenderTarget(0, saved_rt);
         dev->SetDepthStencilSurface(saved_ds);
         dev->SetViewport(&saved_vp);
+        eyestate::ForgetViewport();
         if (saved_rt) saved_rt->Release();
         if (saved_ds) saved_ds->Release();
     }
